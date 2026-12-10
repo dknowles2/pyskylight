@@ -75,6 +75,39 @@ skylight = Skylight(TokenAuth("<access token>"))
 
 Sign out with `await auth.revoke()`.
 
+### Emailed codes
+
+Since November 2026 Skylight can follow a correct password with a six-digit code emailed to
+the account. `PasswordAuth` stops there; `SkylightAuth` finishes the sign-in, and keeps the
+token so it rarely has to:
+
+```python
+from pyskylight import LoginChallenge, Skylight, SkylightAuth
+
+auth = SkylightAuth(
+    email,
+    password,
+    device_fingerprint=device_id,  # any stable id; keep it between runs
+    token=stored_token,  # from last time, or None
+    on_token=store_token,  # called with every new token
+)
+
+if auth.token is None:
+    result = await auth.start_login()
+    if isinstance(result, LoginChallenge):
+        await result.submit(input("Code from Skylight's email: "))
+
+skylight = Skylight(auth)
+```
+
+Only `start_login()` and `LoginChallenge.resend()` ever cause an email. When a stored token
+stops working in the background, requests raise `VerificationRequiredError` instead, and it is
+time to call `start_login()` again.
+
+A wrong code raises `InvalidVerificationCodeError` and can be retried on the same challenge.
+`ChallengeExpiredError` means Skylight ended the sign-in. `TermsAcceptanceRequiredError` means
+it wants its updated terms accepted in a browser first. All of them are `AuthenticationError`s.
+
 ## Common operations
 
 ```python
