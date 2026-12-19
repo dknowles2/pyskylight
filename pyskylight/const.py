@@ -24,6 +24,13 @@ API_VERSION = "2026-05-01"
 #: Value sent in the ``User-Agent`` header.
 USER_AGENT = "SkylightMobile (web)"
 
+#: The browser :class:`~pyskylight.auth.SkylightAuth` presents as on the sign-in
+#: pages, which are the web app's. API calls keep :data:`USER_AGENT`.
+LOGIN_USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
 #: Refresh the access token this many seconds before it actually expires.
 TOKEN_EXPIRY_MARGIN = 60
 

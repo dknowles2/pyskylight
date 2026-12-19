@@ -18,15 +18,19 @@ reverse-engineered from observed traffic and can change without notice.
 
 from __future__ import annotations
 
-from .auth import Auth, PasswordAuth, TokenAuth
+from .auth import Auth, LoginChallenge, PasswordAuth, SkylightAuth, TokenAuth
 from .client import Skylight
 from .exceptions import (
     ApiError,
     AuthenticationError,
+    ChallengeExpiredError,
+    InvalidVerificationCodeError,
     NotAuthorizedError,
     NotFoundError,
     RateLimitError,
     SkylightError,
+    TermsAcceptanceRequiredError,
+    VerificationRequiredError,
 )
 from .jsonapi import ApiObject, Document
 from .models import (
@@ -64,15 +68,18 @@ __all__ = [
     "AuthenticationError",
     "CalendarEvent",
     "Category",
+    "ChallengeExpiredError",
     "Chore",
     "ChoreGroups",
     "ChoreStatus",
     "Device",
     "Document",
     "Frame",
+    "InvalidVerificationCodeError",
     "ListItem",
     "ListItemStatus",
     "ListKind",
+    "LoginChallenge",
     "NightlightColor",
     "NotAuthorizedError",
     "NotFoundError",
@@ -82,12 +89,15 @@ __all__ = [
     "Reward",
     "RewardPoint",
     "Skylight",
+    "SkylightAuth",
     "SkylightError",
     "SkylightList",
     "SourceCalendar",
     "TaskBoxItem",
+    "TermsAcceptanceRequiredError",
     "Token",
     "TokenAuth",
     "User",
+    "VerificationRequiredError",
     "__version__",
 ]

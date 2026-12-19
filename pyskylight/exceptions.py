@@ -7,6 +7,10 @@ from typing import Any
 __all__ = [
     "SkylightError",
     "AuthenticationError",
+    "VerificationRequiredError",
+    "InvalidVerificationCodeError",
+    "ChallengeExpiredError",
+    "TermsAcceptanceRequiredError",
     "NotAuthorizedError",
     "NotFoundError",
     "RateLimitError",
@@ -22,6 +26,29 @@ class AuthenticationError(SkylightError):
     """Raised when the login flow could not produce an access token.
 
     This means the credentials were rejected, or the login flow changed shape.
+    """
+
+
+class VerificationRequiredError(AuthenticationError):
+    """Raised when Skylight wants the code it emails and nobody is there to type it.
+
+    Nothing has been emailed yet: sign in with
+    :meth:`~pyskylight.auth.SkylightAuth.start_login` to be sent one.
+    """
+
+
+class InvalidVerificationCodeError(AuthenticationError):
+    """Raised when Skylight refuses a code. The challenge is open for another try."""
+
+
+class ChallengeExpiredError(AuthenticationError):
+    """Raised when Skylight ends a half-finished sign-in, which has to start again."""
+
+
+class TermsAcceptanceRequiredError(AuthenticationError):
+    """Raised when Skylight wants its updated terms accepted before any sign-in.
+
+    Only the account holder can do that, in a browser.
     """
 
 
