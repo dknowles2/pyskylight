@@ -217,6 +217,6 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
-# Skylight credentials read by local development scripts
+# Skylight credentials that local development scripts read
 .skylight
 .skylight-*

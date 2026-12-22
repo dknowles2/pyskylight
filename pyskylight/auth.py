@@ -1,20 +1,20 @@
 """Authentication for the Skylight API.
 
-Skylight uses OAuth 2.0 authorization code + PKCE, with credential entry handled
-by a server-rendered Rails login form:
+Skylight uses the OAuth 2.0 authorization code flow with PKCE. The email and
+password go into a login form on a web page:
 
 1. ``GET /oauth/authorize`` redirects to ``/auth/session/new`` and sets a
-   ``skylightcloud_session`` cookie. The login page carries a Rails CSRF token
-   in ``<meta name="csrf-token">``.
-2. ``POST /auth/session`` submits ``authenticity_token``/``email``/``password``
-   and redirects back to ``/oauth/authorize``.
-3. ``/oauth/authorize`` then redirects to the app's ``redirect_uri`` with
+   ``skylightcloud_session`` cookie. The login page contains a CSRF token in
+   ``<meta name="csrf-token">``.
+2. ``POST /auth/session`` sends ``authenticity_token``, ``email``, and
+   ``password``. It redirects back to ``/oauth/authorize``.
+3. ``/oauth/authorize`` then redirects to the ``redirect_uri`` of the app, with
    ``?code=...&state=...``.
-4. ``POST /oauth/token`` exchanges the code (plus the PKCE ``code_verifier``)
-   for an access token and refresh token.
+4. ``POST /oauth/token`` sends the code and the PKCE ``code_verifier``. It
+   returns an access token and a refresh token.
 
-:class:`PasswordAuth` drives that flow headlessly. :class:`TokenAuth` skips it
-when a token was obtained some other way.
+:class:`PasswordAuth` does all of these steps without a browser. If you already
+have a token, use :class:`TokenAuth`, which does not log in.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ _REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 
 
 def _pkce_pair() -> tuple[str, str]:
-    """Return a ``(code_verifier, code_challenge)`` pair for PKCE S256."""
+    """Return a ``(code_verifier, code_challenge)`` pair for PKCE with SHA-256."""
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(64)).rstrip(b"=").decode()
     digest = hashlib.sha256(verifier.encode()).digest()
     challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
@@ -70,27 +70,27 @@ def _csrf_token(page: str) -> str:
 
 
 class Auth(ABC):
-    """Supplies (and refreshes) the bearer token used for API requests."""
+    """Supplies the bearer token for API requests, and gets a new one if necessary."""
 
     @abstractmethod
     async def access_token(self) -> str:
-        """Return a currently-valid access token, logging in if needed."""
+        """Return a valid access token. Log in if necessary."""
 
     async def refresh(self) -> str:
-        """Force a new access token and return it.
+        """Get a new access token and return it.
 
-        Called by the client after a ``401``. The default implementation just
-        returns the existing token.
+        The client calls this method after a ``401`` or ``403``. The default
+        implementation returns the current token.
         """
         return await self.access_token()
 
     async def close(self) -> None:
-        """Release any resources owned by this object."""
+        """Close all resources that this object created."""
         return None
 
 
 class TokenAuth(Auth):
-    """Uses a token you already have — e.g. captured from app traffic.
+    """Uses a token that you already have, for example from the traffic of the app.
 
     Args:
         access_token: The bearer token to send.
@@ -100,31 +100,32 @@ class TokenAuth(Auth):
         self._access_token = access_token
 
     async def access_token(self) -> str:
-        """Return the token this object was constructed with."""
+        """Return the token that was passed to the constructor."""
         return self._access_token
 
     async def refresh(self) -> str:
-        """Always fail: a static token cannot be refreshed."""
+        """Raise an error, because this class cannot get a new token."""
         raise AuthenticationError(
             "the supplied access token was rejected and TokenAuth cannot refresh it"
         )
 
 
 class PasswordAuth(Auth):
-    """Logs in with an email and password and keeps the token fresh.
+    """Logs in with an email and password, and gets a new token when necessary.
 
     Args:
         email: Skylight account email.
         password: Skylight account password.
-        session: Optional session used for token/revoke calls. The interactive
-            login always runs on a private session so the Rails login cookie
-            never leaks into an application-wide cookie jar.
-        base_url: Override the auth host. Useful for tests.
+        session: Optional session for the calls that refresh or revoke a token.
+            The login always uses its own private session. Thus, the login cookie
+            does not go into the cookie jar of your application.
+        base_url: Use a different host for authentication. This is useful for
+            tests.
         cookie_jar: Cookie jar for the private login session. The default jar
-            is fine against the real host; override it to reach a host aiohttp
-            declines to set cookies for, such as an IP address or a bare
-            ``localhost`` on aiohttp < 3.10.
-        timeout: Total timeout, in seconds, for each auth request.
+            works with the real host. aiohttp does not store cookies for some
+            hosts, such as an IP address, or ``localhost`` on aiohttp < 3.10. For
+            these hosts, supply a different jar.
+        timeout: Time limit for each authentication request, in seconds.
     """
 
     def __init__(
@@ -149,7 +150,7 @@ class PasswordAuth(Auth):
 
     @property
     def token(self) -> Token | None:
-        """The current token set, if a login has happened."""
+        """The current token, or ``None`` before the first login."""
         return self._token
 
     async def __aenter__(self) -> PasswordAuth:
@@ -164,14 +165,14 @@ class PasswordAuth(Auth):
         await self.close()
 
     async def close(self) -> None:
-        """Close the internally-created session, if any."""
+        """Close the session, if this object created it."""
         if self._owns_session and self._session is not None and not self._session.closed:
             await self._session.close()
         if self._owns_session:
             self._session = None
 
     async def access_token(self) -> str:
-        """Return a valid access token, logging in or refreshing as needed."""
+        """Return a valid access token. Log in or refresh the token if necessary."""
         async with self._lock:
             if self._token is None:
                 self._token = await self._login()
@@ -180,13 +181,13 @@ class PasswordAuth(Auth):
             return self._token.access_token
 
     async def refresh(self) -> str:
-        """Mint a new access token, by refresh grant if possible."""
+        """Get a new access token. Use the refresh token if possible, or log in again."""
         async with self._lock:
             self._token = await self._refresh_or_login(self._token)
             return self._token.access_token
 
     async def revoke(self) -> None:
-        """Revoke the current access token and forget it (sign out)."""
+        """Sign out: revoke the current access token and delete it from this object."""
         async with self._lock:
             token = self._token
             self._token = None
@@ -242,7 +243,7 @@ class PasswordAuth(Auth):
         verifier, challenge = _pkce_pair()
         state = secrets.token_urlsafe(24)
 
-        # A private cookie jar: the Rails session cookie is scoped to this flow.
+        # Use a private cookie jar, so that only this login can use the login cookie.
         async with aiohttp.ClientSession(
             headers=self._headers(), cookie_jar=self._cookie_jar
         ) as session:
@@ -303,11 +304,12 @@ class PasswordAuth(Auth):
         state: str | None = None,
         max_redirects: int = 10,
     ) -> tuple[str | None, str | None, str | None]:
-        """Walk redirects by hand, stopping at the OAuth redirect URI.
+        """Follow redirects one at a time, and stop at the OAuth redirect URI.
 
-        Returns ``(body, final_url, code)``. ``code`` is set only when the chain
-        reached :data:`~pyskylight.const.REDIRECT_URI`, which is never fetched: the
-        authorization code is read straight out of the ``Location`` header.
+        Returns ``(body, final_url, code)``. ``code`` is set only if a redirect
+        points to :data:`~pyskylight.const.REDIRECT_URI`. This method does not
+        request that URL. It reads the authorization code from the ``Location``
+        header.
         """
         for _ in range(max_redirects):
             async with session.request(

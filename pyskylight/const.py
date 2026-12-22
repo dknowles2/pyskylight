@@ -2,30 +2,30 @@
 
 from __future__ import annotations
 
-#: Root of the Skylight web/API host.
+#: Base URL of the Skylight website and API.
 BASE_URL = "https://app.ourskylight.com"
 
-#: Prefix shared by every REST endpoint.
+#: Start of the path of every API endpoint.
 API_PREFIX = "/api"
 
-#: OAuth client identifier used by the Skylight mobile/web app.
+#: OAuth client id of the Skylight mobile and web app.
 CLIENT_ID = "skylight-mobile"
 
-#: Redirect target registered for :data:`CLIENT_ID`. The host is *not* the API
-#: host; the client only ever detects the redirect, it never follows it.
+#: Redirect URL that Skylight accepts for :data:`CLIENT_ID`. This is *not* the API
+#: host. The client detects the redirect but does not follow it.
 REDIRECT_URI = "https://ourskylight.com/welcome"
 
-#: OAuth scope requested by the first-party app.
+#: OAuth scope that the Skylight app requests.
 SCOPE = "everything"
 
-#: Value sent in the ``Skylight-Api-Version`` header.
+#: Value of the ``Skylight-Api-Version`` header.
 API_VERSION = "2026-05-01"
 
-#: Value sent in the ``User-Agent`` header.
+#: Value of the ``User-Agent`` header.
 USER_AGENT = "SkylightMobile (web)"
 
-#: Refresh the access token this many seconds before it actually expires.
+#: Get a new access token this many seconds before the old one expires.
 TOKEN_EXPIRY_MARGIN = 60
 
-#: Default total timeout, in seconds, for a single request.
+#: Default time limit for one request, in seconds.
 DEFAULT_TIMEOUT = 30

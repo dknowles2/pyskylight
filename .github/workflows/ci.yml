@@ -5,7 +5,7 @@ on:
     branches: [main]
   pull_request:
 
-# A second push to a PR makes the first run irrelevant.
+# If there is a new push to a PR, stop the run for the previous push.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -25,8 +25,8 @@ jobs:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
-      # setup-uv is pinned to an exact version, unlike everything else here:
-      # from v8 it stopped publishing major tags, so `@v9` does not resolve.
+      # Use an exact version for setup-uv. Since v8, it does not publish tags
+      # for major versions, so a tag such as `@v9` does not exist.
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
@@ -44,10 +44,10 @@ jobs:
           path: coverage.xml
 
   lowest-versions:
-    # The dependency floors in pyproject.toml are a claim; this checks it.
-    # A resolved lock can't express them — it has to satisfy every supported
-    # Python, which rules out the oldest aiohttp — so install the floor
-    # directly on the oldest interpreter instead.
+    # Test with the minimum dependency versions from pyproject.toml. uv.lock
+    # cannot contain them, because its versions must work with every supported
+    # Python version, and the oldest aiohttp does not. For this reason, install
+    # the minimum versions directly, on the oldest supported Python version.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -72,7 +72,7 @@ jobs:
       - run: uv run mypy pyskylight
 
   pre-commit:
-    # Catches anything a contributor committed with --no-verify.
+    # Checks commits for which a contributor skipped the hooks (--no-verify).
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -85,7 +85,7 @@ jobs:
           path: ~/.cache/pre-commit
           key: pre-commit-${{ hashFiles('.pre-commit-config.yaml') }}
       - name: Run hooks
-        # mypy and pytest have dedicated jobs above; no need to pay twice.
+        # Skip mypy and pytest, because the jobs above already run them.
         env:
           SKIP: mypy,pytest
         run: uv run pre-commit run --all-files --show-diff-on-failure
@@ -95,8 +95,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          # hatch-vcs reads the version from the git tags, which a shallow
-          # clone does not have.
+          # Get the full history. hatch-vcs reads the version from the git
+          # tags, and the default checkout does not include them.
           fetch-depth: 0
       - uses: astral-sh/setup-uv@v10.4.2
       - run: uv build

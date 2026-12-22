@@ -1,4 +1,4 @@
-"""Minimal JSON:API document handling and dataclass deserialization.
+"""Read JSON:API documents and convert them to dataclasses.
 
 The Skylight API returns JSON:API-style documents::
 
@@ -8,10 +8,10 @@ The Skylight API returns JSON:API-style documents::
         "meta": {...},
     }
 
-This module turns those into frozen dataclasses. Every model keeps the raw
-resource dict around, because the upstream schema is reverse-engineered and
-documents ``additionalProperties: true`` nearly everywhere: attributes that
-pylight does not know about are still reachable via ``obj.attributes``.
+This module converts them to frozen dataclasses. Skylight does not publish a
+schema, and the API can send attributes that pyskylight does not know. For this
+reason, each model keeps the original resource dict. Use ``obj.attributes`` to
+read any attribute.
 """
 
 from __future__ import annotations
@@ -34,28 +34,28 @@ __all__ = [
     "relationships",
 ]
 
-#: ``field(metadata=...)`` key: read this attribute name instead of the field name.
+#: ``field(metadata=...)`` key: the name of the JSON attribute, if it is not the field name.
 ALIAS = "pyskylight.alias"
-#: ``field(metadata=...)`` key: read the id of a to-one relationship.
+#: ``field(metadata=...)`` key: read the id from a relationship to one resource.
 RELATIONSHIP = "pyskylight.relationship"
-#: ``field(metadata=...)`` key: read the ids of a to-many relationship.
+#: ``field(metadata=...)`` key: read the ids from a relationship to many resources.
 RELATIONSHIPS = "pyskylight.relationships"
 
 T = TypeVar("T", bound="ApiObject")
 
 
 def alias(name: str) -> dict[str, str]:
-    """Map a dataclass field onto a differently-named JSON attribute."""
+    """Read a dataclass field from a JSON attribute with a different name."""
     return {ALIAS: name}
 
 
 def relationship(name: str) -> dict[str, str]:
-    """Map a dataclass field onto the id of a to-one relationship."""
+    """Read a dataclass field from the id in a relationship to one resource."""
     return {RELATIONSHIP: name}
 
 
 def relationships(name: str) -> dict[str, str]:
-    """Map a dataclass field onto the ids of a to-many relationship."""
+    """Read a dataclass field from the ids in a relationship to many resources."""
     return {RELATIONSHIPS: name}
 
 
@@ -84,11 +84,12 @@ def _parse_date(value: Any) -> date | None:
 
 
 def _decode(hint: Any, value: Any) -> Any:
-    """Coerce ``value`` to ``hint``, best-effort.
+    """Convert ``value`` to the type ``hint``, if possible.
 
-    Unknown or unparseable values are passed through rather than raising: the
-    upstream schema is observed, not specified, so a surprising type is a
-    documentation bug and not a reason to fail the whole request.
+    This function does not raise an exception for bad data. Skylight does not
+    publish a schema, so an unexpected type must not make the full request fail.
+    A number or date that cannot be converted becomes ``None``. Most other
+    unexpected values are returned unchanged.
     """
     if value is None:
         return None
@@ -145,10 +146,10 @@ class ApiObject:
     """Base class for JSON:API resources.
 
     Attributes:
-        id: The JSON:API resource id. Always a string, even when the underlying
-            value is numeric.
-        raw: The undecoded resource dict, including any attributes pylight does
-            not model.
+        id: The JSON:API resource id. This is always a string, even if the value
+            is a number.
+        raw: The original resource dict. It includes attributes that have no
+            field in the model.
     """
 
     id: str
@@ -156,12 +157,12 @@ class ApiObject:
 
     @property
     def attributes(self) -> dict[str, Any]:
-        """The raw ``attributes`` object, including unmodeled keys."""
+        """The original ``attributes``, including keys that have no field in the model."""
         return self.raw.get("attributes") or {}
 
     @classmethod
     def from_resource(cls: type[T], resource: dict[str, Any]) -> T:
-        """Build an instance from a single JSON:API resource object."""
+        """Create an instance from one JSON:API resource object."""
         attributes = resource.get("attributes") or {}
         hints = get_type_hints(cls)
         kwargs: dict[str, Any] = {
@@ -195,12 +196,12 @@ class ApiObject:
 
     @classmethod
     def from_document(cls: type[T], document: Any) -> list[T]:
-        """Build a list of instances from a JSON:API document's ``data``."""
+        """Create a list of instances from a JSON:API document's ``data``."""
         return [cls.from_resource(r) for r in Document(document).data_list]
 
     @classmethod
     def one_from_document(cls: type[T], document: Any) -> T:
-        """Build a single instance from a JSON:API document's ``data``."""
+        """Create one instance from a JSON:API document's ``data``."""
         data = Document(document).data
         if not isinstance(data, dict):
             raise ValueError("document has no primary resource object")
@@ -208,19 +209,19 @@ class ApiObject:
 
 
 class Document:
-    """A parsed JSON:API document."""
+    """A JSON:API document."""
 
     def __init__(self, payload: Any) -> None:
         self.payload: dict[str, Any] = payload if isinstance(payload, dict) else {}
 
     @property
     def data(self) -> Any:
-        """The primary ``data`` member (a resource, a list, or ``None``)."""
+        """The ``data`` value: a resource, a list, or ``None``."""
         return self.payload.get("data")
 
     @property
     def data_list(self) -> list[dict[str, Any]]:
-        """The primary data coerced to a list of resource objects."""
+        """The ``data`` value, always as a list of resource objects."""
         data = self.data
         if isinstance(data, list):
             return [d for d in data if isinstance(d, dict)]
@@ -230,22 +231,22 @@ class Document:
 
     @property
     def included(self) -> list[dict[str, Any]]:
-        """The ``included`` compound-document members."""
+        """The related resources in ``included``."""
         value = self.payload.get("included")
         return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
 
     @property
     def meta(self) -> dict[str, Any]:
-        """The top-level ``meta`` object."""
+        """The ``meta`` object of the document."""
         value = self.payload.get("meta")
         return value if isinstance(value, dict) else {}
 
     def included_of(self, resource_type: str) -> list[dict[str, Any]]:
-        """All included resources of the given JSON:API ``type``."""
+        """Return all included resources that have this JSON:API ``type``."""
         return [r for r in self.included if r.get("type") == resource_type]
 
     def find_included(self, resource_type: str, resource_id: str) -> dict[str, Any] | None:
-        """Look up one included resource by type and id."""
+        """Find one included resource by its type and id."""
         for resource in self.included:
             if resource.get("type") == resource_type and str(resource.get("id")) == str(
                 resource_id

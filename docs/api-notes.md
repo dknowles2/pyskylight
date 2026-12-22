@@ -1,18 +1,21 @@
 # API sources and where they disagree
 
-pyskylight is built from two independent reverse-engineering efforts:
+pyskylight uses information from two separate projects. Each one worked out how the
+Skylight API behaves by studying the Skylight app:
 
-| Source | What it is | Strength |
+| Source | What it is | What it is good for |
 |---|---|---|
-| [mightybandito/Skylight](https://github.com/mightybandito/Skylight) — `docs/openapi/openapi.yaml`, v0.3.0 | An OpenAPI 3.0.3 spec plus redacted request/response captures | **Response shapes.** Concrete JSON:API attribute names, types, and nullability for the resources it covers |
-| [Local notes gist](https://gist.github.com/dknowles2/b8eab833eb23eb388c3d78999a3565f8) | A hand-written endpoint reference derived from app traffic and client bundle symbols | **Breadth and auth.** ~150 endpoints across 15 areas, plus the full OAuth login flow and required headers |
+| [mightybandito/Skylight](https://github.com/mightybandito/Skylight): `docs/openapi/openapi.yaml`, v0.3.0 | An OpenAPI 3.0.3 spec, with recorded requests and responses that have private data removed | **Response formats.** For the resources it covers, it gives attribute names, types, and which values can be null |
+| [Local notes gist](https://gist.github.com/dknowles2/b8eab833eb23eb388c3d78999a3565f8) | A hand-written list of endpoints, taken from app traffic and from names in the app's code | **Number of endpoints, and login.** About 150 endpoints in 15 areas, plus the full OAuth login flow and the required headers |
 
-They barely overlap, which is what makes them useful together: the spec has 12
-paths with real schemas; the gist has the whole surface with almost no schemas.
+The two sources cover different things, so they work well together. The spec has 12 paths
+with full schemas. The gist lists all known endpoints but has almost no schemas.
+
+In this document, "the spec" is the OpenAPI spec and "the gist" is the local notes gist.
 
 ## Coverage
 
-The OpenAPI spec documents 12 paths, all read-only except two:
+The spec documents these 12 paths. All of them only read data, except two:
 
 - `GET /api/frames/{frameId}`
 - `GET|POST /api/frames/{frameId}/chores`
@@ -24,88 +27,99 @@ The OpenAPI spec documents 12 paths, all read-only except two:
 - `GET /api/frames/{frameId}/calendar_events`
 - `GET /api/frames/{frameId}/rewards`, `GET .../reward_points`
 
-The gist adds everything else: user/profile, frame lifecycle, device alarms and
-resets, chore search/move/completions, task-box CRUD, calendar accounts and
-WebCal, meals, nudges, photos/albums, rewards CRUD and redemption, Sidekick
-(AI auto-creation), frame user access, Plus subscription, and utility endpoints.
+The gist adds everything else:
+
+- users and profiles
+- creating, changing, and removing frames
+- device alarms and resets
+- searching, moving, and completing chores
+- reading, changing, and deleting task box items
+- calendar accounts and WebCal
+- meals
+- nudges
+- photos and albums
+- changing and redeeming rewards
+- Sidekick (creates items automatically with AI)
+- user access to frames
+- the Plus subscription
+- utility endpoints
 
 ## Where they conflict
 
-**Authentication.** The OpenAPI spec declares two security schemes —
-`Authorization: Basic <opaque token>` and `Authorization: Bearer <JWT>` — and its
-`docs/auth.md` says to capture one by hand with a proxy. The gist documents the
-actual flow: OAuth 2.0 authorization code + PKCE against `/oauth/authorize` and
-`/oauth/token`, with credentials posted to a Rails login form at `/auth/session`.
+**Authentication.** The spec lists two ways to authenticate:
+`Authorization: Basic <opaque token>` and `Authorization: Bearer <JWT>`. Its `docs/auth.md`
+tells you to use a proxy to copy a token by hand. The gist documents the real login flow.
+That flow is OAuth 2.0 authorization code with PKCE, through `/oauth/authorize` and
+`/oauth/token`. The email and password go to a login form at `/auth/session`.
 
-*pyskylight follows the gist* and implements the flow end to end
-([`pyskylight/auth.py`](../pyskylight/auth.py)). The `Basic` scheme in the spec is
-almost certainly a legacy token seen in older captures — note the gist's
-`POST /api/oauth/legacy_token_exchange`. `TokenAuth` covers that case: pass any
-pre-obtained token and pyskylight sends it as a bearer token.
+*pyskylight follows the gist* and does the full login flow
+([`pyskylight/auth.py`](../pyskylight/auth.py)). The `Basic` token in the spec is almost
+certainly an old type of token from older recordings. The gist also lists
+`POST /api/oauth/legacy_token_exchange`, which supports this idea. If you already have a
+token, use `TokenAuth`. It sends any token as a bearer token.
 
-**Creating chores.** The spec documents `POST /api/frames/{frameId}/chores` with
-a JSON:API single-resource body, and ships a captured example. The gist lists
-only `POST /api/frames/{frameId}/chores/create_multiple`. Both are plausible —
-the app likely uses the bulk endpoint while the singular one still exists.
+**Creating chores.** The spec documents `POST /api/frames/{frameId}/chores` with a JSON:API
+body that contains one resource, and includes a recorded example. The gist lists only
+`POST /api/frames/{frameId}/chores/create_multiple`. Both can be correct. The app probably
+uses the second endpoint, and the first one still exists.
 
-*pyskylight exposes both*: `create_chore()` (JSON:API, matches the captured example)
-and `create_chores()` (bulk).
+*pyskylight supports both.* `create_chore()` uses the first endpoint, and `create_chores()`
+uses the second.
 
-**Task box.** The spec has only `POST .../task_box/items`; the gist adds `GET`,
-`PATCH`, and `DELETE`. pyskylight implements all four, with the response typed from
-the spec's `TaskBoxItemAttributes`.
+**Task box.** The spec has only `POST .../task_box/items`. The gist adds `GET`, `PATCH`, and
+`DELETE`. pyskylight supports all four. The response type comes from `TaskBoxItemAttributes`
+in the spec.
 
-**Headers.** The spec mentions none beyond `Authorization`. The gist records that
-every app request sends `User-Agent: SkylightMobile (web)` and
-`Skylight-Api-Version: 2026-05-01` alongside `Accept: application/json`. pyskylight
-sends all four on every request; see [`pyskylight/const.py`](../pyskylight/const.py).
+**Headers.** The spec mentions only `Authorization`. The gist shows that the app sends
+`User-Agent: SkylightMobile (web)`, `Skylight-Api-Version: 2026-05-01`, and
+`Accept: application/json` with every request. pyskylight sends all four headers with every
+request. See [`pyskylight/const.py`](../pyskylight/const.py).
 
-**Base URL.** Same host either way: the spec's server is
-`https://app.ourskylight.com` with paths including `/api`; the gist quotes the
-base as `https://app.ourskylight.com/api`.
+**Base URL.** Both sources use the same host. The server in the spec is
+`https://app.ourskylight.com`, and its paths include `/api`. The gist gives the base URL as
+`https://app.ourskylight.com/api`.
 
-**Spec version.** The repo's README claims OpenAPI 3.1; the file declares 3.0.3.
-Cosmetic, but worth knowing if you tool against it.
+**Spec version.** The README of the spec project says OpenAPI 3.1, but the file says 3.0.3.
+This matters only if you use tools that read the spec.
 
 ## Schema details worth keeping
 
-Facts only the OpenAPI spec and its examples record:
+Only the spec and its examples record these facts:
 
-- **Chore ids are per-occurrence.** `chore.id` is `"<chore_id>-<date>"`. The spec
-  says the underlying id is `chore.attributes.id`; live traffic says otherwise —
-  see the corrections below.
-- **`recurrence_set` holds RRULEs**, e.g.
-  `"RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO;WKST=SU"` (a list, not a string — see
-  below).
-- **Colors are `#RRGGBB`**, though one captured example (`get-lists-listid.json`)
-  shows a 7-character value with no `#`, so treat the leading `#` as optional.
-- **`list.kind`** is `shopping` or `to_do`; **`list_item.status`** is `pending` or
-  `completed`; **`chore.status`** is at least `pending`.
-- **`GET .../lists/{listId}`** returns list items under `included` and sections
-  under `meta.sections`. `SkylightList` from `get_list()` resolves both.
-- **304 Not Modified** is documented on nearly every GET, so the API is
-  conditional-request aware. pyskylight returns `None` (or an empty list) rather
-  than treating it as an error; it does not yet send `If-None-Match`.
-- **`calendar_events`** requires `date_min` and `date_max`, and accepts an
-  `include` CSV of `categories,calendar_account,event_notification_setting`.
-- **`chores`** accepts `after`, `before`, `include_late`, and
-  `filter=linked_to_profile`.
+- **Each occurrence of a chore has its own id.** `chore.id` is `"<chore_id>-<date>"`. The
+  spec says that `chore.attributes.id` is the id of the chore itself, but real responses
+  show that this is wrong. See the corrections below.
+- **`recurrence_set` contains RRULEs** (rules that say when an event repeats), for example
+  `"RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO;WKST=SU"`. It is a list, not a string. See below.
+- **Colors are `#RRGGBB`.** One recorded example (`get-lists-listid.json`) shows a
+  7-character value with no `#`, so do not assume that the `#` is always there.
+- **`list.kind`** is `shopping` or `to_do`. **`list_item.status`** is `pending` or
+  `completed`. **`chore.status`** can be `pending`, and possibly other values.
+- **`GET .../lists/{listId}`** returns the list items in `included` and the sections in
+  `meta.sections`. `get_list()` puts both of them in the `SkylightList` that it returns.
+- **304 Not Modified** is documented for almost every GET, so the API seems to support
+  requests such as "send this only if it changed". pyskylight does not treat a 304 as an
+  error. It returns `None` or an empty list. It does not send `If-None-Match` yet.
+- **`calendar_events`** requires `date_min` and `date_max`. It also accepts `include`, a
+  comma-separated list of `categories,calendar_account,event_notification_setting`.
+- **`chores`** accepts `after`, `before`, `include_late`, and `filter=linked_to_profile`.
 
-Everything the spec marks `additionalProperties: true` — which is nearly every
-resource — is preserved verbatim on each model as `.attributes`.
+The spec marks almost every resource with `additionalProperties: true`, which means that the
+API can send more fields than the spec lists. Each model keeps all the fields, unchanged, in
+`.attributes`.
 
-## Error bodies come in two shapes
+## Error responses have two formats
 
-Undocumented, and worth knowing because half of them are useless without the
-field name. A complaint about the request as a whole arrives as a list of
+No source documents this. It is important because one of the two formats makes no sense
+without the field name. If the problem is with the whole request, the API returns a list of
 sentences:
 
 ```json
 {"errors": ["only repeating chores can be skipped"]}
 ```
 
-A complaint about particular fields arrives as a mapping instead, and the
-message on its own says nothing:
+If the problem is with specific fields, the API returns an object. The key is the field
+name, and the message does not repeat it:
 
 ```json
 {"errors": {"instance_date": ["must be blank"]}}
@@ -113,55 +127,54 @@ message on its own says nothing:
 {"errors": {"summary": ["can't be blank"]}}
 ```
 
-Both were captured from a 422 on a test frame. Which shape you get depends on
-the endpoint, not the status: `PUT .../chores/{id}/completions` and
-`PUT .../chores/{id}` return the mapping, while a rejected `status` value on the
-same completions endpoint returns the list.
+We recorded both formats from 422 responses on a test frame. The status code does not tell
+you which format you will get. `PUT .../chores/{id}/completions` and `PUT .../chores/{id}`
+return the object. But if you send an invalid `status` to the same completions endpoint, it
+returns the list.
 
-`ApiError` normalizes both — `.errors` is always a list of strings, with the
-field name joined onto its message, and `str(error)` is those joined with `; `.
+`ApiError` converts both formats. `.errors` is always a list of strings, and each string
+starts with the field name if there is one. `str(error)` joins the strings with `; `.
 
-## Verified against a live account
+## Tested on a real account
 
-Every non-destructive (GET) call in pyskylight was run against a real Skylight
-account — 36/36 succeed. That pass corrected both sources:
+We ran every pyskylight call that only reads data (GET) against a real Skylight account.
+All 36 calls worked. This test showed errors in both sources:
 
-**Chore ids.** `attributes.id` is *not* the numeric chore id the spec implies; it
-repeats the occurrence id (`"90317769-2026-08-02"`). The addressable id is the
-`group` attribute, with `series` alongside it. `Chore.chore_id` reads `group`.
+**Chore ids.** The spec implies that `attributes.id` is the numeric chore id. It is not. It
+is the occurrence id again (`"90317769-2026-08-02"`). The id to use in requests is the
+`group` attribute. There is also a `series` attribute. `Chore.chore_id` reads `group`.
 
-**`recurrence_set` is a list of RRULE strings**, not a single string. Calendar
-events likewise carry `rrule` as a list.
+**`recurrence_set` is a list of RRULE strings**, not one string. In calendar events, `rrule`
+is also a list.
 
-**Profile pictures.** The spec's `profile_pic_url` does not exist. Categories
-return `profile_picture_urls`, a dict of `small`/`medium`/`large`/`xl`/`original`.
+**Profile pictures.** `profile_pic_url` from the spec does not exist. Categories return
+`profile_picture_urls`, an object with the keys `small`, `medium`, `large`, `xl`, and
+`original`.
 
-**`/api/frames/calendar` and `/api/frames/photo` return collections**, not a
-single frame — the resource type is `approved_viewer_frame`. Hence
-`get_calendar_frames()` and `get_photo_frames()`, both plural.
+**`/api/frames/calendar` and `/api/frames/photo` return lists**, not one frame. The resource
+type is `approved_viewer_frame`. For this reason, `get_calendar_frames()` and
+`get_photo_frames()` have plural names.
 
 **`/chores/all` is not a JSON:API document.** It returns
-`{"chores": {...}, "routines": {...}}`, each bucketed into `late`, `today`,
-`today_timed`, `any_day`, and `future`, each bucket its own `{data, included}`
-document. Modeled as `ChoreGroups`.
+`{"chores": {...}, "routines": {...}}`. Each of these contains the groups `late`, `today`,
+`today_timed`, `any_day`, and `future`. Each group is a separate `{data, included}` document.
+The model for this response is `ChoreGroups`.
 
-**"Up for Grabs" chores are only in `/chores/all`.** A chore with
-`up_for_grabs: true` has no category — nobody owns it until somebody claims it.
-`GET /chores` never returns one, in any window: querying today, today plus late,
-and a full week all came back with zero uncategorized chores while
-`/chores/all` held eight. `up_for_grabs` and `filter` are both rejected as query
-parameters there (`422`), so there is no way to ask for them. Use
-`get_all_chores()`, and `Chore.unassigned` to pick them out.
+**"Up for Grabs" chores are only in `/chores/all`.** A chore with `up_for_grabs: true` has no
+category, because it belongs to nobody until somebody claims it. `GET /chores` never returned
+one. We requested today, today plus late chores, and a full week. None of the results
+contained a chore without a category, but `/chores/all` contained eight. `GET /chores` also
+rejects `up_for_grabs` and `filter` as query parameters (`422`), so you cannot ask for these
+chores. Use `get_all_chores()`, then use `Chore.unassigned` to find them.
 
-**Making a chore up for grabs takes two fields at once.** `PUT
-/api/frames/{id}/chores/{id}` with `{"up_for_grabs": true}` returns `200` and
-changes nothing; `{"up_for_grabs": true, "category_id": null}` works. Creating
-one directly is not possible — `POST /chores` answers `422 Category is
-required.` whether or not `up_for_grabs` is set, with or without an explicit
-null category.
+**To make a chore up for grabs, you must send two fields together.**
+`PUT /api/frames/{id}/chores/{id}` with `{"up_for_grabs": true}` returns `200` and changes
+nothing. `{"up_for_grabs": true, "category_id": null}` works. You cannot create a chore that
+is already up for grabs. `POST /chores` returns `422 Category is required.` with or without
+`up_for_grabs`, and also if you send a null category.
 
-**Completing a chore: whether `category_id` belongs in the body depends on the
-chore.** Verified on a test frame, both directions:
+**When you complete a chore, the chore determines whether you must send `category_id`.** We
+tested all four cases on a test frame:
 
 | Chore | `category_id` sent | Result |
 | --- | --- | --- |
@@ -170,16 +183,16 @@ chore.** Verified on a test frame, both directions:
 | Up for grabs | yes | `200`, `completed_category` set to that category |
 | Up for grabs | no | `422` |
 
-So an up-for-grabs chore cannot be completed anonymously: the API insists on
-knowing who claimed it. `completed_category_id`, `completed_category`, and
-`completed_by` are all rejected — `category_id` is the name.
+Thus, to complete an up-for-grabs chore, you must say who did it. The field name is
+`category_id`. The API rejects `completed_category_id`, `completed_category`, and
+`completed_by`.
 
 **`/reward_points` is a plain JSON array** of
-`{category_id, current_point_balance, lifetime_points_earned}` — no JSON:API
-envelope, so `RewardPoint` is not an `ApiObject`.
+`{category_id, current_point_balance, lifetime_points_earned}`. It is not a JSON:API
+document, so `RewardPoint` is not an `ApiObject`.
 
-**Four endpoints reject requests missing a parameter neither source lists as
-required**, with a 422:
+**Three endpoints reject requests if a parameter is missing**, with a 422. Neither source
+lists these parameters as required:
 
 | Endpoint | Required | Error |
 |---|---|---|
@@ -187,88 +200,88 @@ required**, with a 422:
 | `nudges` | `after` **and** `before` | `After is required` / `Before is required` |
 | `meals/sittings` | `date_min`, `date_max` | `Date min is required` |
 
-pyskylight makes all of these required arguments.
+pyskylight makes all of these arguments required.
 
-**Relationship names vary by endpoint.** `calendar_events` side-loads
-`categories` (plural, to-many) while `countdowns` returns `category` (singular).
-`CalendarEvent` exposes both `category_id` and `category_ids`.
+**Relationship names are different between endpoints.** `calendar_events` returns
+`categories` (plural, zero or more). `countdowns` returns `category` (singular, one).
+`CalendarEvent` has both `category_id` and `category_ids`.
 
-**Attribute coverage** is much wider than either source documented — frames carry
-36 attributes (sleep schedule, slideshow settings, feature bundle, share token),
-devices 24 (including nightlight and sleep sound), chores 22, calendar events 23.
-All are now modeled.
+**The API returns many more attributes than either source documents.** Frames have 36
+attributes (such as the sleep schedule, slideshow settings, feature bundle, and share token).
+Devices have 24 (including the nightlight and sleep sound). Chores have 22, and calendar
+events have 23. The models now include all of them.
 
-## Write calls, verified against a test frame
+## Write calls, tested on a test frame
 
-All write endpoints were then exercised against a dedicated throwaway frame —
-34/34 succeed, with every created object deleted afterwards. This overturned the
-biggest assumption carried over from the OpenAPI spec.
+We then tested all endpoints that write data, on a separate frame used only for tests. All 34
+calls worked. We deleted every object that we created. These tests showed that the most
+important thing we had assumed from the spec was wrong.
 
-**Writes are not JSON:API.** The spec documents `POST /chores` taking
-`{"data": {"type": "chore", "attributes": {...}}}`, and ships a captured example
-of exactly that. The live API ignores it — the wrapper is silently dropped and
-the request fails validation on the (now missing) fields:
+**Requests that write data do not use JSON:API.** The spec says that `POST /chores` takes
+`{"data": {"type": "chore", "attributes": {...}}}`, and includes a recorded example of this.
+The real API ignores the `data` wrapper and does not report it. The request then fails,
+because the API cannot find the required fields:
 
 ```
 POST /lists  {"data": {"type": "list", "attributes": {"label": "x", ...}}}
 422 Label can't be blank; Kind can't be blank; Color can't be blank
 ```
 
-Every create and update takes a **flat** body instead: `{"label": "x", "kind":
-"shopping", "color": "#00526D"}`. That holds for categories, chores, task box
-items, lists, list items, calendar events, rewards, nudges, and albums. The
-spec's example is presumably from an older API version.
+Every create and update request takes a simple object, with all fields at the top level:
+`{"label": "x", "kind": "shopping", "color": "#00526D"}`. This is true for categories,
+chores, task box items, lists, list items, calendar events, rewards, nudges, and albums. The
+example in the spec probably comes from an older version of the API.
 
-**Singular vs plural category fields.** `POST /chores` takes `category_id` and
-rejects `category_ids`; `POST /chores/create_multiple` is the reverse and takes
-`category_ids` — that is what "multiple" means, one chore per profile, not a
-batch of different chores. A `{"chores": [...]}` array returns a 500. Rewards,
-nudges, and reward points all take `category_ids`.
+**Singular and plural category fields.** `POST /chores` takes `category_id` and rejects
+`category_ids`. `POST /chores/create_multiple` does the opposite. "Multiple" here means the
+same chore for more than one profile, not a set of different chores. If you send a
+`{"chores": [...]}` array, the API returns a 500. Rewards, nudges, and reward points all take
+`category_ids`.
 
-**A category is mandatory** for chores, rewards, nudges, and reward points
+**A category is required** for chores, rewards, nudges, and reward points
 (`422 Category is required` / `Category ids is required`).
 
-**Completions.** `PUT /chores/{id}/completions` accepts `status` values
-`"complete"` and `"pending"` — **not** `"completed"`, and not `"skipped"`, both
-of which fail `status is not included in the list`. `instance_date` is required
-for recurring chores and rejected for one-time ones. `category_id` is rejected
-outright (`must be blank`) — except on an up-for-grabs chore, where it is what
-records who claimed it.
+**Completions.** `PUT /chores/{id}/completions` accepts the `status` values `"complete"` and
+`"pending"`. It does **not** accept `"completed"` or `"skipped"`. Both fail with
+`status is not included in the list`. `instance_date` is required for recurring chores and
+rejected for one-time chores. `category_id` is rejected (`must be blank`), except for an
+up-for-grabs chore. In that case, it records who claimed the chore.
 
-**`instance_time` is required too, for a chore with a time of day.** Verified on
-a live frame: a recurring chore with `start_time: "06:00"` answers `422
-instance_time can't be blank` when only `instance_date` is sent. Pass
-`start_time` back unchanged — `"06:00"` is accepted, and the value is what
-distinguishes the two occurrences of a chore that repeats morning and evening.
-The occurrence id shows the same thing: an untimed chore is
-`"<chore_id>-<date>"`, a timed one `"<chore_id>-<date>-<HHMM>"`.
+**`instance_time` is also required if a chore has a time of day.** We tested this on a real
+frame. For a recurring chore with `start_time: "06:00"`, the API returns
+`422 instance_time can't be blank` if you send only `instance_date`. Send the value of
+`start_time` without changes, for example `"06:00"`. A chore can repeat in the morning and in
+the evening, and the time identifies which of the two you mean. The occurrence id has the
+same difference. Without a time, it is `"<chore_id>-<date>"`. With a time, it is
+`"<chore_id>-<date>-<HHMM>"`.
 
-**`apply_to` is conditional.** `DELETE /chores/{id}` rejects it on a one-time
-chore with `400 one-time chores should not have a value for apply_to`, and needs
-it for recurring ones. It is optional on update. pyskylight defaults it to unset.
+**`apply_to` is not always allowed.** For a one-time chore, `DELETE /chores/{id}` rejects it
+with `400 one-time chores should not have a value for apply_to`. For a recurring chore,
+`DELETE` requires it. For updates, it is optional. pyskylight does not send it unless you
+set it.
 
-**Move takes a neighbour, not an index.** Every scalar form of `position` fails
-with `422 Position is required` — including query and form encodings. The real
-shape is an object: `{"position": {"before": <chore_id>}}` or `{"after": ...}`.
-The unhelpful error comes from the object-shape check, which reports
-`position must include at least one of \`before\` or \`after\`` only once
-`position` is a dict.
+**To move a chore, you give the chore next to the new position, not an index.** If `position`
+is a number or a string, the API always returns `422 Position is required`, even if you send
+it in the query or as form data. The correct value is an object:
+`{"position": {"before": <chore_id>}}` or `{"after": ...}`. The error message does not
+explain this. You get a more useful message only if `position` is already an object:
+``position must include at least one of `before` or `after` ``.
 
-**Field names.** Albums take `title`, not `name`. Nudges take `body` and
-`deliver_at`, not `summary` and `start` — and they turn out to be spoken
-reminders, with `voice_kind` and `audio_url` fields.
+**Field names.** Albums use `title`, not `name`. Nudges use `body` and `deliver_at`, not
+`summary` and `start`. Nudges are spoken reminders, and have the fields `voice_kind` and
+`audio_url`.
 
-**Create responses vary.** `POST /chores` and most creates return a single
-resource under `data`; `POST /chores/create_multiple` and `POST /rewards` return
-a **list**. pyskylight returns `list[Chore]` and `list[Reward]` for those two.
+**Create requests do not all return the same thing.** `POST /chores` and most other create
+requests return one resource in `data`. `POST /chores/create_multiple` and `POST /rewards`
+return a **list**. For these two, pyskylight returns `list[Chore]` and `list[Reward]`.
 
-**Colors are validated** against the palette from `GET /api/colors`; an
-arbitrary hex is rejected with `Color is invalid`.
+**Only some colors are valid.** The color must be in the list from `GET /api/colors`. The API
+rejects any other value with `Color is invalid`.
 
-## Meals, verified against a test frame
+## Meals, tested on a test frame
 
-**A recipe's name is `summary`.** There is no `title`. `description` is one free
-text field carrying both halves, in the loose shape the app writes:
+**The name of a recipe is in `summary`.** There is no `title`. `description` is one text field
+that contains both the ingredients and the instructions. The app writes it like this:
 
 ```
 Ingredients:
@@ -279,207 +292,196 @@ Instructions:
 1. Pour milk over cereal and enjoy.
 ```
 
-Nothing enforces that shape, and there is no structured ingredient list anywhere
-on the resource.
+The API does not check this format. The resource does not contain a separate list of
+ingredients.
 
-**`meal_category_id` is required to create one**, and its absence is a bare
-`422 Unprocessable Entity` naming no field — unlike most validation failures
-here, which say what is missing. The four categories (Breakfast, Lunch, Dinner,
-Snack) come with the frame; nothing observed creates a fifth.
+**You must send `meal_category_id` to create a recipe.** If it is missing, the API returns
+only `422 Unprocessable Entity`, and does not say which field is missing. Most other errors
+in this API do name the field. Each frame comes with four categories (Breakfast, Lunch,
+Dinner, Snack). We did not find a way to create more.
 
-**`add_to_grocery_list` is asynchronous.** It returns the recipe immediately,
-with `meta.auto_creation_intent_id` and a matching `tool_call_id` — Skylight
-parses the ingredients out of the free text server-side, and the items appear a
-few seconds later. Re-reading the list straight after the call shows nothing;
-about ten seconds in, `- Tortillas / - Ground beef / - Salsa` had become three
-list items.
+**`add_to_grocery_list` finishes its work after it responds.** It returns the recipe
+immediately, with `meta.auto_creation_intent_id` and a matching `tool_call_id`. The Skylight
+server then finds the ingredients in the text, and adds them to the list a few seconds later.
+If you read the list immediately after the call, you will not see them. In our test, after
+about ten seconds, `- Tortillas / - Ground beef / - Salsa` had become three list items.
 
-**The destination is not a choice.** Ingredients always land on the list whose
-`default_grocery_list` is set. Verified by giving a frame a second shopping list
-and adding a recipe: the default took all three items and the second stayed
-empty. A client offering to pick a list would be lying.
+**You cannot choose the list.** The ingredients always go to the list that has
+`default_grocery_list` set. To test this, we added a second shopping list to a frame and then
+added a recipe. All three items went to the default list, and the second list stayed empty.
+Do not offer a choice of list in your application, because the choice would have no effect.
 
-## The photo feed, verified against a live account
+## The photo feed, tested on a real account
 
-Skylight calls photos **messages**. `GET /frames/{id}/messages` returns them
-newest first, 30 to a page, with `meta.current_page` and `meta.num_pages` — 180
-photos across 6 pages on the account tested.
+Skylight calls photos **messages**. `GET /frames/{id}/messages` returns 30 photos per page,
+with the newest first. The response includes `meta.current_page` and `meta.num_pages`. The
+account we tested had 180 photos on 6 pages.
 
-**The page size is not negotiable.** `page` selects a page; `per_page` and
-`limit` are both accepted and ignored, and a JSON:API-style `page[size]` is a
-404. So a client wanting the newest photo asks for page 1 and takes the first
-entry.
+**You cannot change the page size.** `page` selects a page. The API accepts `per_page` and
+`limit` but ignores them. `page[size]`, the JSON:API form, returns a 404. To get the newest
+photo, request page 1 and use the first entry.
 
-**Asset URLs are signed and expire.** `asset_url` and `thumbnail_url` are
-CloudFront URLs carrying an `Expires` roughly a week out, minted fresh on each
-read — fetch them, do not store them.
+**The photo URLs expire.** `asset_url` and `thumbnail_url` are signed CloudFront URLs that
+expire after about one week. The API creates new URLs each time you read the message. Download
+the photo when you need it, and do not store the URL.
 
-Every message observed had `asset_type: "photo"`, and captions were empty
-throughout, so the field is real but unexercised on that account. Frames do
-support video, so other asset types presumably exist and are not characterised
-here.
+Every message we saw had `asset_type: "photo"` and an empty caption. The caption field exists,
+but we have not seen it in use. Frames also support video, so there are probably other asset
+types. We have no information about them.
 
-## Nudges, verified against a test frame
+## Nudges, tested on a test frame
 
-A nudge is a spoken reminder: the frame reads the `body` aloud at `deliver_at`,
-to the profiles in `category_ids`.
+A nudge is a spoken reminder. The frame reads the `body` aloud at the time in `deliver_at`,
+for the profiles in `category_ids`.
 
-**A calendar display never plays one.** Two nudges were sent to a real
-`15-CAL-2.0` targeting a family member — one with `deliver_at` set to now, one
-scheduled two minutes ahead. Neither was heard, and neither appeared on the
-frame, while every API-side signal said it had worked: the resource was created,
-the audio rendered, the listing showed it.
+**A calendar display does not play nudges.** We sent two nudges for a family member to a real
+`15-CAL-2.0`. One had `deliver_at` set to the current time, and the other was two minutes
+later. We did not hear either of them, and neither appeared on the frame. However, the API
+showed no problem. It created the nudges, created the audio, and included them in the list.
 
-This is most likely the Buddy split that alarms make explicit with `422 Device
-must be a buddy device`. Alarms hang off a *device*, so there is something to
-validate against; nudges hang off the *frame*, where nothing knows what hardware
-will have to speak them, so the write is accepted regardless. Treat a successful
-`create_nudge` as no evidence that anybody will hear it.
+The most likely reason is that only a Skylight Buddy can play nudges. The API says this
+clearly for alarms: `422 Device must be a buddy device`. An alarm belongs to a *device*, so
+the API can check the type of device. A nudge belongs to the *frame*, so the API does not know
+which device must play it, and it accepts the request. If `create_nudge` succeeds, this does
+not mean that anybody will hear the nudge.
 
-**The speech is rendered in the cloud.** `audio_url` is `null` on the created
-resource and holds a presigned S3 URL for `nudge_<id>.mp3` within about ten
-seconds. The URL is signed per read with a short expiry, so it is a thing to
-fetch, never a thing to store.
+**The Skylight server creates the audio.** `audio_url` is `null` when you create the nudge.
+Within about ten seconds, it contains a signed S3 URL for `nudge_<id>.mp3`. The API creates a
+new URL each time you read the nudge, and the URL expires soon. Download the audio when you
+need it, and do not store the URL.
 
-**Both `deliver_at` and `category_ids` are required**, and neither is validated
-beyond being present: an empty list is `422 Category ids is required`, while a
-`deliver_at` in the past is accepted without complaint. Whether the frame plays
-a nudge whose time has already passed is unknown — it cannot be observed through
-the API, and needs a real frame within earshot.
+**`deliver_at` and `category_ids` are both required**, but the API checks them very little. An
+empty list returns `422 Category ids is required`. A `deliver_at` in the past is accepted. We
+do not know if the frame plays a nudge when its time has already passed. The API does not show
+this. To find out, you must listen to a real frame.
 
-**`voice_kind` defaults to `kirk_voice`.** An unknown value returns a
-`500 Internal Server Error` rather than a validation error, so the valid set
-cannot be enumerated by probing, and there is no endpoint listing voices the way
-`GET /api/colors` lists the palette.
+**The default `voice_kind` is `kirk_voice`.** An unknown value returns a
+`500 Internal Server Error`, not a validation error. For this reason, you cannot find the valid
+values by trying different names. There is also no endpoint that lists the voices, as
+`GET /api/colors` does for colors.
 
-**Delivered nudges are not cleaned up.** They stay listed indefinitely, so the
-listing is a history as well as a schedule.
+**The API does not delete nudges after it delivers them.** The list contains both past and
+future nudges.
 
-**`after` and `before` are both required** (`422 After/Before is required`), and
-`before` behaves as an instant at midnight UTC rather than as an inclusive day:
-a nudge at `2026-08-09T03:01Z` is absent from a query with `before=2026-08-09`,
-even though that instant is the evening of the 8th in the frame's own timezone.
-To cover a day, pass the day after it. Only that one boundary was tested.
+**`after` and `before` are both required** (`422 After/Before is required`). `before` means
+midnight UTC at the start of that date, so it does not include that day. For example, a query
+with `before=2026-08-09` does not return a nudge at `2026-08-09T03:01Z`, although that time is
+still the evening of the 8th in the time zone of the frame. To include a full day, pass the
+next day. We tested only this one case.
 
-## Device settings, verified against live hardware
+## Device settings, tested on real hardware
 
-Tested against a real, activated display, each write read back and restored.
+We tested these settings on a real, activated display. After each change, we read the value
+back and then restored the original.
 
-**Display settings live on the device, not the frame.** `PUT /api/frames/{id}`
-accepts `brightness`, `sleeps_at`, `slideshow_speed`, `show_caption` and the
-rest, returns `200` — and applies **none** of them. The same fields sent to
-`PUT /api/frames/{frameId}/devices/{deviceId}` work. A silent no-op is the worst
-kind of failure for a client, so `update_frame()` carries a warning and
-`update_device()` is the method to reach for.
+**Display settings belong to the device, not to the frame.** `PUT /api/frames/{id}` accepts
+`brightness`, `sleeps_at`, `slideshow_speed`, `show_caption`, and the other settings. It
+returns `200`, but changes **none** of them. The same fields work if you send them to
+`PUT /api/frames/{frameId}/devices/{deviceId}`. Because the first call fails without an error,
+the documentation of `update_frame()` has a warning. Use `update_device()` instead.
 
-**Writable on a device** (all verified, changed and restored): `name`,
+**You can change these fields on a device** (we changed and restored each one): `name`,
 `brightness`, `nightlight`, `nightlight_brightness`, `sleep_sound_volume`,
 `sleeps_at`, `wakes_at`, `slideshow_speed`, `show_caption`, `blur_effect`,
 `side_by_side`, `show_heart`.
 
-**`nightlight_color` is an enum.** Accepted: `off`, `red`, `orange`, `yellow`,
-`green`, `blue`, `pink`. Rejected with `422 Nightlight color is not included in
-the list`: `white`, `warm`, `purple`. Modeled as `NightlightColor`.
+**`nightlight_color` accepts only some values:** `off`, `red`, `orange`, `yellow`,
+`green`, `blue`, `pink`. The API rejects `white`, `warm`, and `purple` with
+`422 Nightlight color is not included in the list`. `NightlightColor` contains the valid
+values.
 
-**`sleep_mode` accepts only its current value.** Every other candidate —
-`off`, `nightlight`, `dim`, `clock_only`, `photo`, `sleep_sound` — returns
-**HTTP 500**, not a 422. A server error rather than a validation error hints the
-other modes need something else configured first, so treat this field as
-read-only until that is understood.
+**`sleep_mode` accepted only its current value.** We also tried `off`, `nightlight`, `dim`,
+`clock_only`, `photo`, and `sleep_sound`. Each one returned **HTTP 500**, not a 422. A server
+error can mean that the other modes need a different setting first. Until we know more, do not
+try to change this field.
 
-**Renaming a frame is blocked for activated hardware:**
-`422 Contact help@myskylight.com to rename this device`. It succeeds on a frame
-with no display attached, which is why the earlier write testing missed it.
+**You cannot rename a frame that has an activated display.** The API returns
+`422 Contact help@myskylight.com to rename this device`. Renaming works on a frame that has no
+display. For this reason, the earlier write tests did not find the problem.
 
-**Alarms need a Buddy device.** `POST
-/api/frames/{id}/devices/{id}/alarms` on a calendar display returns
-`422 Device must be a buddy device`, whatever the body — an empty object, a
-`time`, or a `name` all fail identically, before any field validation runs. So
-the alarm body remains uncaptured, and `Alarm` still exposes only
-`attributes`.
+**Alarms need a Buddy device.** On a calendar display,
+`POST /api/frames/{id}/devices/{id}/alarms` returns `422 Device must be a buddy device` for
+any body. We tried an empty object, a `time`, and a `name`, and the result was the same. The
+API checks the device before it checks the fields. Thus, we have not recorded a valid alarm
+body, and `Alarm` has only `attributes`.
 
-Skylight Buddy is a separate product; a `15-CAL-2.0` calendar is not one.
-`GET` and `DELETE` on the alarms collection work on a non-Buddy device and
-simply report none.
+Skylight Buddy is a separate product. A `15-CAL-2.0` calendar is not a Buddy. On a device that
+is not a Buddy, `GET` and `DELETE` for alarms work, but there are no alarms.
 
-**`role == "buddy"` is the discriminator.** The device attributes carry no
-`buddy` flag, but they do carry `role`, `null` on a calendar. That was a guess
-here until the vendor's own web client confirmed it — its `deviceUtils.isBuddy`
-is exactly:
+**To identify a Buddy, check that `role == "buddy"`.** A device has no `buddy` attribute, but
+it has a `role` attribute, which is `null` on a calendar. This was a guess at first. The
+Skylight web app then confirmed it. Its `deviceUtils.isBuddy` function is:
 
 ```js
 function t(t){return !!t && 'buddy' === t.attributes.role}
 ```
 
-and `areAllBuddyDevices` (every device passing that test) is what routes the app
-to its Buddy screens instead of its calendar ones.
+The app also has `areAllBuddyDevices`, which is true if every device passes this test. If it is
+true, the app shows its Buddy screens instead of its calendar screens.
 
-**The nightlight and sleep sound are Buddy features, and the API will not tell
-you so.** This is the trap worth reading before trusting a `200` from
-`update_device`. On a `15-CAL-2.0`, in a single run:
+**The nightlight and sleep sound are Buddy features, but the API does not tell you this.** Read
+this section before you rely on a `200` from `update_device`. We got these results on a
+`15-CAL-2.0`, in one test session:
 
 | Call | Result |
 | --- | --- |
 | `POST .../devices/{id}/alarms` | `422 Device must be a buddy device` |
-| `GET .../devices/{id}` | returns `nightlight`, `nightlight_brightness`, `nightlight_color`, with stored non-default values |
-| `PUT nightlight: true` | `200`, re-read confirms |
-| `PUT nightlight_brightness: 33` | `200`, re-read confirms |
-| `PUT nightlight_color: "green"` | `200`, re-read confirms |
+| `GET .../devices/{id}` | returns `nightlight`, `nightlight_brightness`, `nightlight_color`, with stored values that are not the defaults |
+| `PUT nightlight: true` | `200`, and a second read shows the new value |
+| `PUT nightlight_brightness: 33` | `200`, and a second read shows the new value |
+| `PUT nightlight_color: "green"` | `200`, and a second read shows the new value |
 | `PUT nightlight_color: "purple"` | `422 Nightlight color is not included in the list` |
 
-Present, writable, persisted across an independent `GET`, and enum-validated —
-on the same device, minutes apart from the alarm rejection. Every server-side
-signal says these fields work. They are still Buddy-only:
+The device returns these fields. You can change them, the server stores the new values, and it
+checks that the color is valid. On the same device, a few minutes apart, the API rejected an
+alarm. Everything in the API suggests that these fields work, but they are only for a Buddy:
 
-- The app renders the nightlight toggle and its brightness slider in exactly one
-  place, its Buddy sleep screen, under the label key `buddy:label.nightlight`,
-  alongside Buddy sleep sounds and built from `buddyConstants`.
-- `nightlight_color` appears **nowhere** in the app bundle. No Skylight client
-  reads or writes it on any device.
-- Sleep sounds are the same story: `buddyConstants.sleepSounds` is
-  `brown_noise`, `ocean_waves`, `rain`, `stream`, `white_noise`, offered only on
-  that Buddy screen. A calendar reports `sleep_sound: null` with a stored
-  `sleep_sound_volume`.
+- The app shows the nightlight switch and its brightness slider in only one place: the Buddy
+  sleep screen. The label key is `buddy:label.nightlight`. The Buddy sleep sounds are on the
+  same screen, and the screen uses `buddyConstants`.
+- `nightlight_color` is **not** in the app's code at all. The app does not read or write it on
+  any device.
+- Sleep sounds are similar. `buddyConstants.sleepSounds` contains `brown_noise`,
+  `ocean_waves`, `rain`, `stream`, and `white_noise`, and the app offers them only on that
+  Buddy screen. A calendar returns `sleep_sound: null` with a stored `sleep_sound_volume`.
 
-So the Buddy check that rejects alarms does not extend to these fields — they
-are simply columns the server will store for anything. A `200` means the value
-was persisted, not that any hardware acts on it, and a client that treats
-"writable" as "supported" will offer controls that do nothing. Gate on `role`.
+The API checks for a Buddy when you create an alarm, but not when you change these fields. The
+server stores the values for any device. A `200` means that the server stored the value. It does
+not mean that the device uses it. If your application offers these settings for every device,
+some of them will do nothing. Check `role` first.
 
-**`sleep_mode` is `screen_off` or `dim_clock`**, from the same `buddyConstants`.
-The 500s recorded above came from guessing at names — `off`, `nightlight`,
-`dim`, `clock_only`, `photo`, `sleep_sound` are all invalid, and `dim_clock` was
-never among the values tried. Untested against live hardware.
+**`sleep_mode` is `screen_off` or `dim_clock`**, according to the same `buddyConstants`. The
+500 errors above occurred because we guessed the names. `off`, `nightlight`, `dim`,
+`clock_only`, `photo`, and `sleep_sound` are all invalid, and we did not try `dim_clock`. We
+have not tested these two values on a real device.
 
-**The alarm body is known after all**, from the app's `defaultAlarmAttributes`:
+**We do know the fields of the alarm body**, from `defaultAlarmAttributes` in the app:
 `time` (`"08:30"`), `hour`, `minute`, `enabled`, `volume`, `sound`
-(`"marimba"`), `label`, `snoozable`, `rrule`, `fires_on`. Still unverified — the
-endpoint refuses a non-Buddy device before it looks at the body — so `Alarm`
-continues to expose only `attributes`.
+(`"marimba"`), `label`, `snoozable`, `rrule`, `fires_on`. We have not tested them, because the
+endpoint rejects a device that is not a Buddy before it reads the body. For this reason,
+`Alarm` still has only `attributes`.
 
-**There is no capability map covering any of this.** Frames carry a
-`feature_bundle` — `albums`, `chores`, `timers`, `screensaver` and about twenty
-more, each `{"enabled": bool}`, under a `bundle_name` (`cal_plus` on a Plus
-calendar). Neither alarms nor nightlight appear in it. `role` is the only
-signal.
+**The API does not list which of these features a device supports.** Frames have a
+`feature_bundle` with `albums`, `chores`, `timers`, `screensaver`, and about twenty more. Each
+one is `{"enabled": bool}`. The bundle also has a `bundle_name` (`cal_plus` on a Plus
+calendar). Alarms and the nightlight are not in it. Only `role` gives you this information.
 
-**`hardware_model` is on the frame, not the device, and only in the detail
-endpoint.** `GET /api/frames/{id}` returns `"15-CAL-2.0"`; `GET /api/frames`
-omits the field entirely, and no device attribute carries a model at all. It is
-also not what the app gates on, so prefer `role` for capability questions.
+**`hardware_model` is on the frame, not on the device, and only when you request one frame.**
+`GET /api/frames/{id}` returns `"15-CAL-2.0"`. `GET /api/frames` does not include the field, and
+no device attribute contains a model. The app does not use this field to decide which features to
+show, so use `role` instead.
 
-**Occasional 500s.** A poll against a healthy account returned `500 Internal Server
-Error` once, and thirty consecutive calls across every endpoint afterwards were clean, so
-it is transient rather than an endpoint being broken. Worth expecting rather than
-diagnosing: callers should tolerate one, not treat it as the account being down.
+**The API sometimes returns a 500.** A request to a working account returned
+`500 Internal Server Error` once. We then made thirty more calls to all the endpoints, and none
+of them failed. The error was temporary, and no endpoint was broken. Your code should accept an
+occasional 500, and should not decide from one error that the account is unavailable.
 
 ## Known gaps
 
-**Alarms** cannot be exercised without Buddy hardware, per the note above. The
-schema is unknown, not merely unwritten: the server rejects the request before
-it validates the body.
+**Alarms.** We cannot test alarms without a Buddy, as explained above. We cannot confirm the
+schema, because the server rejects the request before it checks the body.
 
-`reset_device` (factory reset) and `delete_device` (unpairing) are deliberately
-not exercised, and `reset_device` is not implemented at all. Account-level
-writes (`update_user`, `delete_user`, notification toggles) are untested too,
-having no clean undo.
+**Actions that are hard to undo.** We chose not to test `reset_device` (factory reset) and
+`delete_device` (removes the device from the frame). pyskylight does not have `reset_device`. We
+also did not test calls that change the account (`update_user`, `delete_user`, and the
+notification settings), because there is no safe way to undo them.

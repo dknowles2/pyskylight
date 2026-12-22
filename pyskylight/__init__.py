@@ -1,4 +1,4 @@
-"""pylight — an async Python client for the (unofficial) Skylight API.
+"""pyskylight: an async Python client for the (unofficial) Skylight API.
 
 Example:
     >>> import asyncio
@@ -11,12 +11,15 @@ Example:
     ...             print(chore.summary, chore.start, chore.completed)
     >>> asyncio.run(main())  # doctest: +SKIP
 
-This project is not affiliated with or endorsed by Skylight. The API is
-reverse-engineered from observed traffic and can change without notice.
+Skylight does not endorse this project and has no connection to it. We learned
+how the API works by watching the traffic of the Skylight app. The API can
+change without notice.
 
 """
 
 from __future__ import annotations
+
+from importlib.metadata import version
 
 from .auth import Auth, PasswordAuth, TokenAuth
 from .client import Skylight
@@ -53,7 +56,7 @@ from .models import (
     User,
 )
 
-__version__ = "0.2.0"
+__version__ = version("pyskylight")
 
 __all__ = [
     "Alarm",

@@ -1,8 +1,8 @@
-"""Tests for the JSON:API decoder's edge cases.
+"""Tests for unusual input to the JSON:API decoder.
 
-The upstream schema is observed rather than specified, so the decoder's job is
-to be unsurprising when a field is a type nobody expected. These tests pin that
-behaviour down: coerce when possible, pass through when not, never raise.
+Skylight does not publish a schema, so a field can have an unexpected type. The
+decoder must convert the value if possible. If not, it returns the value unchanged
+or returns None. It must not raise an exception.
 """
 
 from dataclasses import dataclass, field
@@ -16,14 +16,14 @@ from pyskylight.jsonapi import ApiObject, Document, alias, relationship, relatio
 
 @dataclass(frozen=True, kw_only=True)
 class Nested(ApiObject):
-    """A resource embedded in another resource's attributes."""
+    """A resource inside the attributes of another resource."""
 
     label: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
 class Sample(ApiObject):
-    """Exercises every branch of the decoder."""
+    """A resource with one field for each type that the decoder supports."""
 
     text: str | None = None
     count: int | None = None
@@ -84,7 +84,7 @@ def test_datetime_parsing(value, expected):
     ("value", "expected"),
     [
         ("2026-08-07", date(2026, 8, 7)),
-        ("2026-08-07T14:30:00Z", date(2026, 8, 7)),  # truncated to the date
+        ("2026-08-07T14:30:00Z", date(2026, 8, 7)),  # only the date is used
         ("garbage", None),
         ("", None),
         (99, None),
@@ -109,7 +109,7 @@ def test_lists_and_dicts():
 
 
 def test_scalar_where_a_list_was_expected_passes_through():
-    # Better a surprising value the caller can inspect than a failed request.
+    # It is better to return an unexpected value than to fail the request.
     assert build(tags="not-a-list").tags == "not-a-list"
 
 
@@ -195,8 +195,8 @@ def test_attributes_property_survives_missing_keys():
 
 
 def test_raw_is_excluded_from_equality():
-    # Two resources with the same decoded fields compare equal even if the
-    # server sent extra keys in one of them.
+    # Two resources are equal if their decoded fields are equal, even if the
+    # server sent more keys for one of them.
     a = build(text="x")
     b = Sample.from_resource(
         {"type": "sample", "id": "1", "attributes": {"text": "x", "extra": "ignored"}}
