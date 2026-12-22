@@ -1,9 +1,9 @@
 """Data models for Skylight API resources.
 
-Field coverage comes from live captures against a real account, cross-checked
-against the reverse-engineered OpenAPI spec. Because the API sends
-``additionalProperties`` freely, every model also keeps its raw resource: reach
-anything unmodeled via :attr:`~pyskylight.jsonapi.ApiObject.attributes`.
+The fields come from real API responses. We compared them with the unofficial
+OpenAPI spec. The API can send attributes that are not in these models. For this
+reason, each model also keeps the original resource. To read an attribute that
+has no field, use :attr:`~pyskylight.jsonapi.ApiObject.attributes`.
 """
 
 from __future__ import annotations
@@ -43,10 +43,10 @@ __all__ = [
 
 
 class ChoreStatus:
-    """Values accepted by the chore completions endpoint.
+    """Values that the chore completions endpoint accepts.
 
-    The API accepts ``"complete"``, not ``"completed"``; ``"skipped"`` is
-    rejected. :attr:`Chore.status` on a fetched chore reads ``"pending"``.
+    The API accepts ``"complete"``. It rejects ``"completed"`` and ``"skipped"``.
+    When you get a chore, its :attr:`Chore.status` is ``"pending"``.
     """
 
     COMPLETE = "complete"
@@ -68,10 +68,10 @@ class ListKind:
 
 
 class NightlightColor:
-    """Values accepted by a device's ``nightlight_color``.
+    """Values that the API accepts for ``nightlight_color`` on a device.
 
-    Probed against a live display; ``white``, ``warm`` and ``purple`` are
-    rejected with ``422 Nightlight color is not included in the list``.
+    We tested these on a real display. The API rejects ``white``, ``warm``, and
+    ``purple`` with ``422 Nightlight color is not included in the list``.
     """
 
     OFF = "off"
@@ -86,7 +86,7 @@ class NightlightColor:
 
 
 class ApplyTo:
-    """Recurrence scope for chore updates and deletes."""
+    """Which occurrences of a recurring chore to update or delete."""
 
     THIS = "this"
     THIS_AND_FUTURE = "this_and_future"
@@ -97,7 +97,7 @@ class ApplyTo:
 class Category(ApiObject):
     """A family member profile.
 
-    Skylight calls these "categories" in the API and "profiles" in the UI.
+    The API calls these "categories". The Skylight app calls them "profiles".
     """
 
     category_id: int | None = field(default=None, metadata=alias("id"))
@@ -114,7 +114,7 @@ class Category(ApiObject):
 
     @property
     def profile_picture_url(self) -> str | None:
-        """The largest available profile picture, if one is set."""
+        """The largest available profile picture, or ``None`` if there is no picture."""
         urls = self.profile_picture_urls
         for key in ("original", "xl", "large", "medium", "small"):
             if isinstance(value := urls.get(key), str) and value:
@@ -124,18 +124,19 @@ class Category(ApiObject):
 
 @dataclass(frozen=True, kw_only=True)
 class Chore(ApiObject):
-    """A chore (task) occurrence.
+    """One occurrence of a chore (task).
 
-    Recurring chores are returned one resource per occurrence, and :attr:`id` is
-    an occurrence id of the form ``"<chore_id>-<date>"``. :attr:`chore_id` is the
-    addressable chore — pass it to update, delete, and completion calls.
+    The API returns a recurring chore once for each occurrence. :attr:`id`
+    identifies the occurrence and has the form ``"<chore_id>-<date>"``.
+    :attr:`chore_id` identifies the chore. Use :attr:`chore_id` to update, delete,
+    or complete the chore.
 
-    A chore with :attr:`up_for_grabs` set has no :attr:`category_id`: nobody owns
-    it until somebody claims it. The Skylight app shows these under "Up for
-    Grabs". They are returned only by
-    :meth:`~pyskylight.client.Skylight.get_all_chores`, never by
-    :meth:`~pyskylight.client.Skylight.get_chores`, and completing one requires
-    naming the profile that did it.
+    A chore that is up for grabs (:attr:`up_for_grabs`) has no
+    :attr:`category_id`. It belongs to nobody until somebody claims it. The
+    Skylight app shows these chores under "Up for Grabs". Only
+    :meth:`~pyskylight.client.Skylight.get_all_chores` returns them.
+    :meth:`~pyskylight.client.Skylight.get_chores` does not. To complete one, you
+    must give the profile that did the chore.
     """
 
     chore_id: str | None = field(default=None, metadata=alias("group"))
@@ -167,12 +168,12 @@ class Chore(ApiObject):
 
     @property
     def unassigned(self) -> bool:
-        """Whether this chore is up for grabs — flagged, and owned by nobody."""
+        """True if this chore is up for grabs and belongs to no profile."""
         return bool(self.up_for_grabs) and self.category_id is None
 
     @property
     def completed(self) -> bool:
-        """Whether this occurrence has been marked complete."""
+        """True if this occurrence is complete."""
         return (
             self.completed_on is not None
             or self.completed_at is not None
@@ -182,13 +183,13 @@ class Chore(ApiObject):
 
 @dataclass(frozen=True, kw_only=True)
 class ChoreGroups:
-    """The bucketed response from ``GET /api/frames/{id}/chores/all``.
+    """The response from ``GET /api/frames/{id}/chores/all``, in groups.
 
     Attributes:
-        chores: Chores keyed by bucket — ``late``, ``today``, ``today_timed``,
-            ``any_day``, ``future``.
-        routines: Routine chores, bucketed the same way.
-        raw: The undecoded response body.
+        chores: Chores in groups. The keys are ``late``, ``today``,
+            ``today_timed``, ``any_day``, and ``future``.
+        routines: Routine chores, in the same groups.
+        raw: The original response body.
     """
 
     chores: dict[str, list[Chore]] = field(default_factory=dict)
@@ -197,7 +198,7 @@ class ChoreGroups:
 
     @classmethod
     def from_response(cls, payload: Any) -> ChoreGroups:
-        """Build from the raw response body."""
+        """Create the groups from the original response body."""
         body: dict[str, Any] = payload if isinstance(payload, dict) else {}
         return cls(
             chores=cls._buckets(body.get("chores")),
@@ -213,7 +214,7 @@ class ChoreGroups:
 
     @property
     def all(self) -> list[Chore]:
-        """Every chore across every bucket, routines included."""
+        """All chores from all groups, including routines."""
         return [
             chore
             for group in (self.chores, self.routines)
@@ -224,7 +225,7 @@ class ChoreGroups:
 
 @dataclass(frozen=True, kw_only=True)
 class TaskBoxItem(ApiObject):
-    """An unscheduled task sitting in the frame's task box (inbox)."""
+    """A task with no date, in the task box (inbox) of the frame."""
 
     item_id: int | None = field(default=None, metadata=alias("id"))
     summary: str | None = None
@@ -245,7 +246,7 @@ class ListItem(ApiObject):
 
     @property
     def completed(self) -> bool:
-        """Whether the item is checked off."""
+        """True if the item is checked."""
         return self.status == ListItemStatus.COMPLETED
 
 
@@ -253,8 +254,8 @@ class ListItem(ApiObject):
 class SkylightList(ApiObject):
     """A grocery or to-do list.
 
-    Named ``SkylightList`` rather than ``List`` to avoid colliding with
-    :class:`typing.List` at call sites.
+    The name is ``SkylightList``, not ``List``, so that you do not confuse it
+    with :class:`typing.List`.
     """
 
     label: str | None = None
@@ -272,12 +273,11 @@ class SkylightList(ApiObject):
 class Message(ApiObject):
     """A photo sent to the frame.
 
-    Skylight calls the photo feed "messages", and every one observed on a live
-    account had ``asset_type`` of ``"photo"`` — videos are a frame feature, so
-    other values presumably exist and are not yet characterised.
+    Skylight calls photos "messages". In all the messages that we saw,
+    ``asset_type`` was ``"photo"``. Frames also support video, so there are
+    probably other values that we do not know.
 
-    The URLs are signed and expire, so they are things to fetch rather than
-    things to store; re-reading the message mints fresh ones.
+    The URLs expire. Do not store them. To get new URLs, read the message again.
     """
 
     caption: str | None = None
@@ -293,10 +293,10 @@ class Message(ApiObject):
 
 @dataclass(frozen=True, kw_only=True)
 class MealCategory(ApiObject):
-    """A slot in the meal planner — Breakfast, Lunch, Dinner, Snack.
+    """A category in the meal planner: Breakfast, Lunch, Dinner, or Snack.
 
-    The four are created with the frame and shared by every recipe; nothing
-    observed creates a fifth.
+    Each frame comes with these four categories, and all recipes use them. We did
+    not find a way to create more.
     """
 
     label: str | None = None
@@ -309,9 +309,9 @@ class MealCategory(ApiObject):
 class Recipe(ApiObject):
     """A recipe in the frame's meal planner.
 
-    The name is :attr:`summary`, not ``title``. :attr:`description` is one free
-    text field holding both the ingredients and the method, in the loose shape
-    the app writes::
+    The name of the recipe is :attr:`summary`, not ``title``. :attr:`description`
+    is one text field that contains the ingredients and the instructions. The app
+    writes it like this::
 
         Ingredients:
         - Cereal
@@ -320,9 +320,10 @@ class Recipe(ApiObject):
         Instructions:
         1. Pour milk over cereal and enjoy.
 
-    Nothing enforces that shape, and there is no structured ingredient list —
-    :meth:`~pyskylight.Skylight.add_recipe_to_grocery_list` is what turns the
-    text into list items, server-side.
+    The API does not check this format, and there is no separate list of
+    ingredients. If you call
+    :meth:`~pyskylight.Skylight.add_recipe_to_grocery_list`, the Skylight server
+    converts the text to list items.
     """
 
     summary: str | None = None
@@ -333,7 +334,7 @@ class Recipe(ApiObject):
 
 @dataclass(frozen=True, kw_only=True)
 class Frame(ApiObject):
-    """A Skylight frame — one household's device, calendar, and content."""
+    """A Skylight frame: the devices, calendar, and content of one household."""
 
     name: str | None = None
     household_name: str | None = None
@@ -378,10 +379,10 @@ class Frame(ApiObject):
 
 @dataclass(frozen=True, kw_only=True)
 class Device(ApiObject):
-    """A physical Skylight device registered to a frame.
+    """A physical Skylight device that belongs to a frame.
 
     Attributes:
-        role: ``"buddy"`` on a Skylight Buddy, ``None`` on a calendar or photo
+        role: ``"buddy"`` for a Skylight Buddy. ``None`` for a calendar or photo
             display. See :attr:`is_buddy`.
     """
 
@@ -412,30 +413,32 @@ class Device(ApiObject):
 
     @property
     def is_buddy(self) -> bool:
-        """Whether this is a Skylight Buddy rather than a calendar or photo frame.
+        """True for a Skylight Buddy, false for a calendar or photo frame.
 
-        Worth checking before offering the nightlight or sleep sound settings.
-        Those are Buddy features, but a calendar display reports them, accepts
-        writes, and stores what it is given — only alarms are refused outright.
-        Skylight's own client draws the line here, on ``role``, and so should
-        anything built on this library. See ``docs/api-notes.md``.
+        Check this before you offer nightlight or sleep sound settings. Only a
+        Buddy has these features. But for a calendar display, the API also returns
+        these settings and stores new values. The API rejects only alarms. The
+        Skylight app uses ``role`` to identify a Buddy, so use it in your
+        application too. See ``docs/api-notes.md``.
         """
         return self.role == "buddy"
 
 
 @dataclass(frozen=True, kw_only=True)
 class Alarm(ApiObject):
-    """An alarm configured on a device.
+    """An alarm on a device.
 
-    No alarm body has been captured from live traffic; read :attr:`attributes`.
-    Alarms are a Skylight Buddy feature: creating one on a calendar display is
-    rejected with ``422 Device must be a buddy device`` before the body is
-    validated. Listing alarms on a non-Buddy device works and returns none.
+    This model has no typed fields, because we have not seen a real alarm. Read
+    :attr:`attributes` instead.
 
-    The field names are known from the app's own defaults — ``time``, ``hour``,
+    Only a Skylight Buddy has alarms. If you create an alarm on a calendar
+    display, the API returns ``422 Device must be a buddy device`` and does not
+    check the body. If you list the alarms on such a device, the list is empty.
+
+    The code of the Skylight app contains these field names: ``time``, ``hour``,
     ``minute``, ``enabled``, ``volume``, ``sound``, ``label``, ``snoozable``,
-    ``rrule``, ``fires_on`` — but nothing here is typed from them until they can
-    be confirmed against Buddy hardware. See ``docs/api-notes.md``.
+    ``rrule``, ``fires_on``. We will not add them to this model until we can test
+    them on a Buddy. See ``docs/api-notes.md``.
     """
 
 
@@ -473,7 +476,7 @@ class CalendarEvent(ApiObject):
 
 @dataclass(frozen=True, kw_only=True)
 class SourceCalendar(ApiObject):
-    """An external calendar synced into a frame."""
+    """An external calendar that is synced to a frame."""
 
     label: str | None = None
     kind: str | None = None
@@ -486,7 +489,7 @@ class SourceCalendar(ApiObject):
 
 @dataclass(frozen=True, kw_only=True)
 class Reward(ApiObject):
-    """A reward that can be redeemed with points."""
+    """A reward that a family member can get in exchange for points."""
 
     name: str | None = None
     description: str | None = None
@@ -502,8 +505,8 @@ class Reward(ApiObject):
 class RewardPoint:
     """A family member's reward point balance.
 
-    ``GET /api/frames/{id}/reward_points`` returns a plain JSON array rather
-    than a JSON:API document, so this is not an :class:`ApiObject`.
+    ``GET /api/frames/{id}/reward_points`` returns a plain JSON array, not a
+    JSON:API document. For this reason, this class is not an :class:`ApiObject`.
     """
 
     category_id: int | None = None
@@ -513,7 +516,7 @@ class RewardPoint:
 
     @classmethod
     def from_response(cls, payload: Any) -> list[RewardPoint]:
-        """Build a list of balances from the raw response body."""
+        """Create a list of balances from the original response body."""
         rows = payload.get("data") if isinstance(payload, dict) else payload
         if not isinstance(rows, list):
             return []
@@ -531,7 +534,7 @@ class RewardPoint:
 
 @dataclass(frozen=True, kw_only=True)
 class Nudge(ApiObject):
-    """A nudge — a spoken reminder played on the frame at a set time."""
+    """A nudge: a spoken reminder that the frame plays at a set time."""
 
     nudge_id: int | None = field(default=None, metadata=alias("id"))
     body: str | None = None
@@ -545,10 +548,11 @@ class Nudge(ApiObject):
 
 @dataclass(frozen=True, kw_only=True)
 class User(ApiObject):
-    """The authenticated user.
+    """The user who is logged in.
 
-    ``GET /api/user`` is not JSON:API-shaped in observed traffic, so this is
-    built from a plain object; :attr:`raw` holds the whole response.
+    ``GET /api/user`` returned a plain object in our tests, not a JSON:API
+    document. In that case, this class puts the user data into a resource dict,
+    and :attr:`raw` contains that dict.
     """
 
     email: str | None = None
@@ -568,7 +572,7 @@ class User(ApiObject):
 
     @classmethod
     def from_response(cls, payload: dict[str, Any]) -> User:
-        """Build a user from either a JSON:API document or a plain object."""
+        """Create a user from a JSON:API document or a plain object."""
         data = payload.get("data") if isinstance(payload, dict) else None
         if isinstance(data, dict) and "attributes" in data:
             user = cls.from_resource(data)
@@ -584,20 +588,21 @@ class User(ApiObject):
                 }
             )
         if user.name is None and isinstance(name := user.profile.get("name"), str):
-            # The display name lives on the nested profile object, not the user.
+            # The display name is in the profile object, not in the user object.
             object.__setattr__(user, "name", name)
         return user
 
 
 @dataclass(frozen=True, kw_only=True)
 class Token:
-    """An OAuth token set.
+    """An OAuth access token and the data that belongs to it.
 
     Attributes:
         access_token: Bearer token for API requests.
-        refresh_token: Token used to mint a new access token.
-        expires_at: Absolute expiry, derived from ``expires_in`` at issue time.
-        token_type: Always ``"Bearer"`` in observed traffic.
+        refresh_token: Token that is used to get a new access token.
+        expires_at: Time when the access token expires. This is calculated from
+            ``expires_in`` when the token is received.
+        token_type: The type of the token. We have only seen ``"Bearer"``.
     """
 
     access_token: str
@@ -607,7 +612,7 @@ class Token:
 
     @property
     def is_expired(self) -> bool:
-        """Whether the access token is past its expiry."""
+        """True if the access token has expired."""
         if self.expires_at is None:
             return False
         return datetime.now(self.expires_at.tzinfo) >= self.expires_at

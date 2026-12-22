@@ -14,8 +14,8 @@ from pyskylight.models import (
     User,
 )
 
-# Shape taken from a live capture: the occurrence id is "<group>-<date>", the
-# addressable chore id is `group`, and recurrence_set is a list.
+# This has the format of a real response. The id of the occurrence is
+# "<group>-<date>", the id of the chore is `group`, and recurrence_set is a list.
 CHORES_DOC = {
     "data": [
         {
@@ -74,7 +74,7 @@ def test_chore_decoding():
 
 
 def test_unassigned_chore():
-    """An "Up for Grabs" chore is flagged and owned by nobody."""
+    """An "Up for Grabs" chore has the flag set and belongs to nobody."""
     up_for_grabs = Chore.from_resource(
         {
             "type": "chore",
@@ -86,8 +86,8 @@ def test_unassigned_chore():
     assert up_for_grabs.unassigned is True
     assert up_for_grabs.category_id is None
 
-    # The flag alone is not enough: the API ignores it unless the category goes
-    # too, so a chore can carry it while still belonging to someone.
+    # The flag is not sufficient. A chore can have the flag and still belong to
+    # somebody, so the category must also be empty.
     still_owned = Chore.from_resource(
         {
             "type": "chore",
@@ -271,11 +271,10 @@ def test_calendar_event_handles_both_category_relationship_shapes():
 
 
 def test_is_buddy_reads_the_role_attribute():
-    """The one signal that says whether the Buddy-only settings mean anything.
+    """Only `role` shows if a device uses the Buddy settings.
 
-    A calendar display reports `nightlight` and friends, accepts writes to them
-    and stores them, so `role` is all a caller has to go on. Skylight's own
-    client tests exactly this.
+    For a calendar display, the API also returns settings such as `nightlight` and
+    stores new values. The Skylight app does the same check of `role`.
     """
     from pyskylight.models import Device
 
@@ -283,6 +282,6 @@ def test_is_buddy_reads_the_role_attribute():
         return Device.from_resource({"type": "device", "id": "1", "attributes": attributes})
 
     assert device(role="buddy").is_buddy
-    # A calendar display: the field is present and null, not missing.
+    # For a calendar display, the field exists and is null.
     assert not device(role=None, nightlight=True).is_buddy
     assert not device().is_buddy

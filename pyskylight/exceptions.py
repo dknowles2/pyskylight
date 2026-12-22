@@ -19,24 +19,24 @@ class SkylightError(Exception):
 
 
 class AuthenticationError(SkylightError):
-    """Raised when the login flow could not produce an access token.
+    """Raised when the login does not give an access token.
 
-    This means the credentials were rejected, or the login flow changed shape.
+    Either Skylight rejected the email or password, or the login process changed.
     """
 
 
 class ApiError(SkylightError):
-    """Raised when the API returns an unsuccessful HTTP status.
+    """Raised when the API returns an HTTP error status.
 
     Attributes:
         status: The HTTP status code.
-        message: The API's explanation, or the HTTP reason phrase if it gave
-            none. This is what :func:`str` shows.
-        errors: The individual complaints behind ``message``, normalized to
-            strings. The API reports a per-field rejection as a mapping —
-            ``{"instance_date": ["must be blank"]}`` — and a whole-request one
-            as a list; both arrive here as ``["instance_date must be blank"]``.
-        url: The URL that was requested.
+        message: The error message from the API. If the API gives no message,
+            this is the HTTP reason phrase. :func:`str` shows this text.
+        errors: The separate errors in ``message``, as a list of strings. If an
+            error is about one field, the string starts with the field name. For
+            example, ``{"instance_date": ["must be blank"]}`` becomes
+            ``["instance_date must be blank"]``.
+        url: The URL of the request.
     """
 
     def __init__(
@@ -55,7 +55,7 @@ class ApiError(SkylightError):
 
 
 class NotAuthorizedError(ApiError):
-    """Raised on HTTP 401/403. The token is missing, expired, or insufficient."""
+    """Raised on HTTP 401/403. The token is missing, expired, or not permitted."""
 
 
 class NotFoundError(ApiError):

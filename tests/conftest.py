@@ -1,4 +1,4 @@
-"""Shared fixtures: a recording stand-in for the Skylight API."""
+"""Shared fixtures, including a fake Skylight API that records requests."""
 
 from collections import deque
 from dataclasses import dataclass, field
@@ -28,7 +28,7 @@ class RecordedRequest:
 
 @dataclass
 class FakeApi:
-    """Records the requests it receives and replays queued responses."""
+    """Records the requests that it receives, and returns the queued responses."""
 
     url: str = ""
     requests: list[RecordedRequest] = field(default_factory=list)
@@ -38,7 +38,7 @@ class FakeApi:
         self.responses.append((status, payload))
 
     def queue_raw(self, text: str, status: int = 200, content_type: str = "text/plain") -> None:
-        """Queue a non-JSON response body."""
+        """Queue a response body that is not JSON."""
         self.responses.append((status, _Raw(text, content_type)))
 
     @property
