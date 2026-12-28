@@ -17,6 +17,10 @@ uv add pyskylight
 pip install pyskylight
 ```
 
+Versions show the release date (`YYYY.M.N`), not compatibility. Any release can contain a
+breaking change, so pin an exact version and read the
+[release notes](https://github.com/dknowles2/pyskylight/releases) before you upgrade.
+
 ## Quick start
 
 ```python
@@ -247,14 +251,18 @@ not store an API token. Set this up once on PyPI (Account → Publishing): owner
 repository `pyskylight`, workflow `release.yml`, environment `pypi`.
 
 To make a release, open the draft on the GitHub releases page, check the notes and the tag
-(`vX.Y.Z`), and publish it. You do not have to change a version number, because `hatch-vcs`
+(`vYYYY.M.N`), and publish it. You do not have to change a version number, because `hatch-vcs`
 reads the version from the tag.
 
 The Release Drafter workflow updates the draft after each merge, and once a day to add
 Dependabot updates. It lists the merged pull requests, and Claude writes a summary of them.
 The next merge replaces manual changes to the draft, so edit it immediately before you
-publish. The version comes from the commit titles: `feat:` changes the minor version, and
-other types change the patch version. A `!` (as in `feat!:`) shows a breaking change.
+publish.
+
+Versions use [CalVer](https://calver.org/): `YYYY.M.N` is the year, the month (with no leading
+zero), and the number of the release in that month, which starts at 0. For example, `2026.12.1`
+is the second release of December 2026. The workflow calculates the version, in UTC. If the
+draft is from last month, the first daily run of the new month updates it.
 
 Claude uses a subscription token in the `CLAUDE_CODE_OAUTH_TOKEN` repository secret. To
 replace the token, run `claude setup-token`. If Claude fails, the draft has the list only.

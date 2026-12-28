@@ -32,17 +32,20 @@ jobs:
     env:
       GH_REPO: ${{ github.repository }}
     steps:
-      # This saves Claude usage, and keeps manual changes to the draft.
-      - name: Check for new commits
+      # This saves Claude usage, and keeps manual changes to the draft. In a new
+      # month the draft needs a new version, so do not skip the first run.
+      - name: Check for new commits or a new month
         id: check
         if: github.event_name == 'schedule'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           last=$(gh api "repos/$GH_REPO/actions/workflows/release-drafter.yml/runs?branch=main&status=success&per_page=1" \
-            --jq '.workflow_runs[0].head_sha // ""')
-          if [ "$last" = "$GITHUB_SHA" ]; then
-            echo "::notice::There are no new commits since the last run."
+            --jq '.workflow_runs[0] | "\(.head_sha) \(.run_started_at // "" | .[:7])"')
+          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          released=$(gh api "repos/$GH_REPO/commits/$latest" --jq .sha)
+          if [ "$last" = "$GITHUB_SHA $(date -u +%Y-%m)" ] || [ "$released" = "$GITHUB_SHA" ]; then
+            echo "::notice::There is nothing new to add to the draft."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -54,9 +57,9 @@ jobs:
           persist-credentials: false
 
       - name: Calculate the next version
-        # A `feat:` commit changes the minor version, and other commits change
-        # the patch version. A breaking change (`feat!:`) changes the major
-        # version, or the minor version before 1.0.
+        # The version is YYYY.M.N: the year and month (UTC), and a number that
+        # starts at 0 each month. The month has no leading zero, because Python
+        # packaging removes it, and then the tag and the package do not match.
         id: version
         if: steps.check.outputs.skip != 'true'
         shell: bash # for pipefail
@@ -64,14 +67,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
-          IFS=. read -r major minor patch <<< "${latest#v}"
-          subjects=$(git log --format=%s "$latest..HEAD")
-          if grep -qE '^[a-z]+(\(.+\))?!:' <<< "$subjects" && [ "$major" -gt 0 ]; then
-            version="$((major + 1)).0.0"
-          elif grep -qE '^(feat(\(.+\))?|[a-z]+(\(.+\))?!):' <<< "$subjects"; then
-            version="$major.$((minor + 1)).0"
+          month=$(date -u +%Y.%-m)
+          if [[ "${latest#v}" =~ ^"$month"\.([0-9]+)$ ]]; then
+            version="$month.$((BASH_REMATCH[1] + 1))"
           else
-            version="$major.$minor.$((patch + 1))"
+            version="$month.0"
           fi
           echo "latest=$latest next=$version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
