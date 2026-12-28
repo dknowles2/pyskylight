@@ -265,7 +265,8 @@ is the second release of December 2026. The workflow calculates the version, in 
 draft is from last month, the first daily run of the new month updates it.
 
 Claude uses a subscription token in the `CLAUDE_CODE_OAUTH_TOKEN` repository secret. To
-replace the token, run `claude setup-token`. If Claude fails, the draft has the list only.
+replace the token, run `claude setup-token`. If Claude fails, the draft does not change, and
+the next daily run tries again.
 
 If you build from a commit that has no tag, the version is based on the last tag, plus a
 `.devN` suffix and a local `+g<sha>` part. PyPI rejects versions with a local part, so you

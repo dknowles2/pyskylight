@@ -1,8 +1,10 @@
 name: Release Drafter
 
-# Keeps a draft of the next release. Release Drafter writes a list of the merged
-# pull requests, and then Claude writes a summary above that list. If Claude
-# fails, the draft keeps the list only. This workflow does not publish anything.
+# Keeps a draft of the next release. Release Drafter makes a list of the merged
+# pull requests, and Claude writes a summary of them. The last step saves both
+# at the same time, so the draft never has the list without the summary. If
+# Claude fails, the draft does not change. This workflow does not publish
+# anything.
 on:
   push:
     branches: [main]
@@ -56,6 +58,15 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Read the current releases
+        # The last step compares this with the releases at that time.
+        if: steps.check.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GH_REPO/releases" \
+            --jq 'map({id, draft, tag_name, name, body})' > "$RUNNER_TEMP/before.json"
+
       - name: Calculate the next version
         # The version is YYYY.M.N: the year and month (UTC), and a number that
         # starts at 0 each month. The month has no leading zero, because Python
@@ -81,6 +92,7 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         with:
           version: ${{ steps.version.outputs.version }}
+          dry-run: true # Only make the list. The last step saves it.
         env:
           GITHUB_TOKEN: ${{ github.token }}
 
@@ -92,6 +104,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ steps.drafter.outputs.body }}
         run: |
+          if [ -z "$NOTES" ]; then
+            echo "::error::Release Drafter did not make a list."
+            exit 1
+          fi
           numbers=$(sed -nE 's/^\* .*\(#([0-9]+)\).*/\1/p' <<< "$NOTES")
           if [ -z "$numbers" ]; then
             echo "::notice::No pull requests merged since the last release."
@@ -162,32 +178,52 @@ jobs:
           # Do not put an error message in the release notes.
           if ! jq -er 'select(.is_error == false) | .result | select(. != "")' \
             "$RUNNER_TEMP/claude.json" > "$RUNNER_TEMP/summary.md"; then
-            echo "::error::Claude did not write the notes. The draft has the list only."
+            echo "::error::Claude did not write the notes."
             jq -r '.result // .subtype' "$RUNNER_TEMP/claude.json"
             exit 1
           fi
 
-      - name: Update the draft
-        if: steps.collect.outputs.found == 'true'
+      - name: Save the draft
+        # Also runs if Claude failed, because the first draft of a release is
+        # useful without a summary.
+        if: ${{ !cancelled() && steps.collect.outputs.found == 'true' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           NOTES: ${{ steps.drafter.outputs.body }}
-          RELEASE: repos/${{ github.repository }}/releases/${{ steps.drafter.outputs.id }}
           TAG: v${{ steps.version.outputs.version }}
         run: |
-          # A person can publish the release while Claude writes. If so, do not
-          # change it.
-          if [ "$(gh api "$RELEASE" --jq .draft)" != "true" ]; then
-            echo "::notice::The release is already published. It was not changed."
+          cd "$RUNNER_TEMP"
+          draft=$(jq -r 'map(select(.draft))[0].id // ""' before.json)
+          if [ ! -s summary.md ] && [ -n "$draft" ]; then
+            echo "::notice::There is no new summary, so the draft was not changed."
             exit 0
           fi
-          {
-            cat "$RUNNER_TEMP/summary.md"
-            printf '\n<details>\n<summary>All changes</summary>\n\n%s\n\n</details>\n' "$NOTES"
-          } > "$RUNNER_TEMP/body.md"
-          # Send the tag too. Without it, GitHub changes the tag of the draft to
-          # `untagged-...`.
-          jq -n --arg tag "$TAG" --rawfile body "$RUNNER_TEMP/body.md" \
-            '{tag_name: $tag, body: $body}' |
-            gh api --method PATCH "$RELEASE" --input - --silent
+
+          # Do not replace the work of a person who published or edited a release
+          # during this run. Fail, so that the next daily run tries again.
+          gh api "repos/$GH_REPO/releases" \
+            --jq 'map({id, draft, tag_name, name, body})' > after.json
+          if ! cmp -s before.json after.json; then
+            echo "::error::A release changed during this run, so the draft was not saved."
+            exit 1
+          fi
+
+          if [ -s summary.md ]; then
+            {
+              cat summary.md
+              printf '\n<details>\n<summary>All changes</summary>\n\n%s\n\n</details>\n' "$NOTES"
+            } > body.md
+          else
+            printf '%s\n' "$NOTES" > body.md
+          fi
+          # Always send the tag. Without it, GitHub changes the tag of the draft
+          # to `untagged-...`.
+          jq -n --arg tag "$TAG" --arg target "$GITHUB_REF_NAME" --rawfile body body.md \
+            '{tag_name: $tag, name: $tag, target_commitish: $target, body: $body, draft: true}' \
+            > release.json
+          if [ -n "$draft" ]; then
+            gh api --method PATCH "repos/$GH_REPO/releases/$draft" --input release.json --silent
+          else
+            gh api --method POST "repos/$GH_REPO/releases" --input release.json --silent
+          fi
