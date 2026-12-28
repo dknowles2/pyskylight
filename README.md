@@ -246,8 +246,18 @@ CI publishes the package with
 not store an API token. Set this up once on PyPI (Account → Publishing): owner `dknowles2`,
 repository `pyskylight`, workflow `release.yml`, environment `pypi`.
 
-To make a release, publish a GitHub release with the tag `vX.Y.Z`. You do not have to change
-a version number, because `hatch-vcs` reads the version from the tag.
+To make a release, open the draft on the GitHub releases page, check the notes and the tag
+(`vX.Y.Z`), and publish it. You do not have to change a version number, because `hatch-vcs`
+reads the version from the tag.
+
+The Release Drafter workflow updates the draft after each merge, and once a day to add
+Dependabot updates. It lists the merged pull requests, and Claude writes a summary of them.
+The next merge replaces manual changes to the draft, so edit it immediately before you
+publish. The version comes from the commit titles: `feat:` changes the minor version, and
+other types change the patch version. A `!` (as in `feat!:`) shows a breaking change.
+
+Claude uses a subscription token in the `CLAUDE_CODE_OAUTH_TOKEN` repository secret. To
+replace the token, run `claude setup-token`. If Claude fails, the draft has the list only.
 
 If you build from a commit that has no tag, the version is based on the last tag, plus a
 `.devN` suffix and a local `+g<sha>` part. PyPI rejects versions with a local part, so you

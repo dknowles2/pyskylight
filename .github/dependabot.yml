@@ -4,17 +4,19 @@ updates:
   - package-ecosystem: "uv"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "daily" # Monday to Friday
+      time: "05:00" # UTC. The release notes run at 07:07.
     groups:
       # Development tools change often, and users do not receive them. Put
-      # all of their updates into one PR each week.
+      # all of their updates into one PR.
       dev:
         dependency-type: "development"
 
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "weekly"
+      interval: "daily" # Monday to Friday
+      time: "05:00" # UTC. The release notes run at 07:07.
     groups:
       actions:
         patterns: ["*"]
