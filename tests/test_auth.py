@@ -2,7 +2,7 @@
 
 import base64
 import hashlib
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlencode
 
 import aiohttp
@@ -174,9 +174,7 @@ async def test_expiring_token_is_refreshed_before_use(auth_url):
         await auth.access_token()
         # The token expires soon, so the next call must get a new one. If not,
         # the token could expire during a request.
-        object.__setattr__(
-            auth.token, "expires_at", datetime.now(timezone.utc) + timedelta(seconds=5)
-        )
+        object.__setattr__(auth.token, "expires_at", datetime.now(UTC) + timedelta(seconds=5))
         assert await auth.access_token() == "access-2"
 
 

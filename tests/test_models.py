@@ -1,6 +1,6 @@
 """Tests for JSON:API decoding and models."""
 
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 
 from pyskylight.jsonapi import Document
 from pyskylight.models import (
@@ -167,7 +167,7 @@ def test_list_relationships_and_items():
     (item,) = [ListItem.from_resource(r) for r in Document(list_doc).included_of("list_item")]
     assert item.label == "Milk"
     assert item.completed is True
-    assert item.created_at == datetime(2025, 8, 25, 9, 0, tzinfo=timezone.utc)
+    assert item.created_at == datetime(2025, 8, 25, 9, 0, tzinfo=UTC)
 
 
 def test_numeric_ids_become_strings():
@@ -195,7 +195,7 @@ def test_user_from_jsonapi_response():
 
 
 def test_token_expiry():
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     assert Token(access_token="a", expires_at=now - timedelta(seconds=1)).is_expired
     assert not Token(access_token="a", expires_at=now + timedelta(hours=1)).is_expired
     assert not Token(access_token="a").is_expired
@@ -253,7 +253,7 @@ def test_calendar_event_handles_both_category_relationship_shapes():
     )
     assert singular.category_id == "77"
     assert singular.category_ids == []
-    assert singular.starts_at == datetime(2026, 8, 7, 14, 0, tzinfo=timezone.utc)
+    assert singular.starts_at == datetime(2026, 8, 7, 14, 0, tzinfo=UTC)
 
     plural = CalendarEvent.from_resource(
         {

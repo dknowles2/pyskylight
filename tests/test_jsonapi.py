@@ -6,7 +6,7 @@ or returns None. It must not raise an exception.
 """
 
 from dataclasses import dataclass, field
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from typing import Any
 
 import pytest
@@ -69,8 +69,8 @@ def test_unparseable_numbers_become_none():
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        ("2026-08-07T14:30:00Z", datetime(2026, 8, 7, 14, 30, tzinfo=timezone.utc)),
-        ("2026-08-07T14:30:00+00:00", datetime(2026, 8, 7, 14, 30, tzinfo=timezone.utc)),
+        ("2026-08-07T14:30:00Z", datetime(2026, 8, 7, 14, 30, tzinfo=UTC)),
+        ("2026-08-07T14:30:00+00:00", datetime(2026, 8, 7, 14, 30, tzinfo=UTC)),
         ("garbage", None),
         ("", None),
         (12345, None),
@@ -95,7 +95,7 @@ def test_date_parsing(value, expected):
 
 
 def test_datetime_passthrough_for_real_objects():
-    moment = datetime(2026, 8, 7, 14, 30, tzinfo=timezone.utc)
+    moment = datetime(2026, 8, 7, 14, 30, tzinfo=UTC)
     assert build(when=moment).when is moment
     assert build(day=moment).day == date(2026, 8, 7)
     assert build(day=date(2026, 8, 7)).day == date(2026, 8, 7)
