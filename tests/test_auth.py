@@ -1,4 +1,4 @@
-"""Tests for the OAuth + PKCE login flow, against a stand-in auth server."""
+"""Tests for the OAuth and PKCE login flow, with a fake authentication server."""
 
 import base64
 import hashlib
@@ -29,11 +29,11 @@ LOGIN_PAGE = f"""<!DOCTYPE html>
 
 
 def _jar() -> aiohttp.CookieJar:
-    """A cookie jar that works against a bare `localhost` test server.
+    """Return a cookie jar that works with a test server on `localhost`.
 
-    aiohttp < 3.10 refuses to store cookies for a host with no dot in it, which
-    silently breaks the Rails session hand-off the login flow depends on. The
-    real host has dots, so the default jar is correct in production.
+    aiohttp < 3.10 does not store cookies for a host name that has no dot. The
+    login flow needs the session cookie, so it would fail. The real host name has
+    dots, so the default jar works in production.
     """
     return aiohttp.CookieJar(unsafe=True)
 
@@ -44,7 +44,7 @@ def _challenge_for(verifier: str) -> str:
 
 
 def make_app(*, password: str = PASSWORD) -> web.Application:
-    """Build a minimal stand-in for the Skylight Rails + Doorkeeper server."""
+    """Create a small fake of the Skylight login server (Rails and Doorkeeper)."""
     app = web.Application()
     state: dict[str, str] = {}
 
@@ -68,7 +68,7 @@ def make_app(*, password: str = PASSWORD) -> web.Application:
         if form.get("authenticity_token") != CSRF:
             raise web.HTTPForbidden(text="invalid authenticity token")
         if form.get("email") != EMAIL or form.get("password") != password:
-            # Rails re-renders the form on bad credentials.
+            # If the credentials are wrong, Rails shows the form again.
             return web.Response(text=LOGIN_PAGE, content_type="text/html")
         response = web.HTTPFound(f"/oauth/authorize?{state['query']}")
         response.set_cookie("skylightcloud_session", "authed")
@@ -136,7 +136,7 @@ async def test_login_returns_token(auth_url):
         assert auth.token is not None
         assert auth.token.refresh_token == "refresh-1"
         assert auth.token.expires_at is not None
-        # A second call reuses the cached token rather than logging in again.
+        # A second call uses the same token and does not log in again.
         assert await auth.access_token() == "access-1"
 
 
@@ -172,8 +172,8 @@ async def test_token_auth_cannot_refresh():
 async def test_expiring_token_is_refreshed_before_use(auth_url):
     async with PasswordAuth(EMAIL, PASSWORD, base_url=auth_url, cookie_jar=_jar()) as auth:
         await auth.access_token()
-        # Inside the refresh margin: the next read should renew rather than
-        # hand back a token that is about to die mid-request.
+        # The token expires soon, so the next call must get a new one. If not,
+        # the token could expire during a request.
         object.__setattr__(
             auth.token, "expires_at", datetime.now(timezone.utc) + timedelta(seconds=5)
         )
@@ -192,7 +192,7 @@ async def test_revoke_clears_the_token(auth_url):
         await auth.access_token()
         await auth.revoke()
         assert auth.token is None
-        # Revoking again is a no-op rather than an error.
+        # A second revoke does nothing and does not raise an error.
         await auth.revoke()
 
 
@@ -211,9 +211,9 @@ async def test_supplied_session_is_not_closed(auth_url):
 
 
 async def test_closed_supplied_session_falls_back_to_a_fresh_login(auth_url):
-    # The refresh grant needs the supplied session; login does not, since it
-    # runs on its own private one. A closed session degrades to a re-login
-    # rather than failing outright.
+    # The refresh request uses the supplied session, but the login uses its own
+    # private session. Thus, if the supplied session is closed, the refresh fails
+    # and PasswordAuth logs in again.
     session = aiohttp.ClientSession()
     await session.close()
     auth = PasswordAuth(EMAIL, PASSWORD, base_url=auth_url, session=session, cookie_jar=_jar())
@@ -240,7 +240,7 @@ def test_token_is_expired_without_expiry():
 
 @pytest.fixture
 async def broken_server_url(request):
-    """A server that fails the login flow in a specific way."""
+    """A server on which the login fails in a specific way."""
     app = web.Application()
     mode = request.param
 
@@ -288,7 +288,7 @@ async def test_login_failures_are_reported(broken_server_url, message):
 
 @pytest.fixture
 async def bad_token_endpoint_url(request):
-    """A server that reaches the token exchange, then fails it."""
+    """A server on which the login works but the token request fails."""
     app = web.Application()
     mode = request.param
 

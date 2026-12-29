@@ -1,4 +1,4 @@
-"""Tests for the Skylight client's request handling and endpoint wiring."""
+"""Tests for the requests that the Skylight client sends, and for its responses."""
 
 import logging
 from datetime import datetime, timezone
@@ -22,7 +22,7 @@ FRAME = "5455113"
 
 
 class RotatingAuth(Auth):
-    """An auth handler that hands out a fresh token on refresh."""
+    """An auth handler that returns a new token after each refresh."""
 
     def __init__(self):
         self.token = "old"
@@ -96,8 +96,8 @@ async def test_create_chore_sends_flat_body(client, api):
     assert chore.id == "9"
     assert api.last.method == "POST"
     assert api.last.path == f"/api/frames/{FRAME}/chores"
-    # Writes are flat form params, not JSON:API documents, and the singular
-    # endpoint takes `category_id` (the plural form is rejected).
+    # The body is a simple JSON object, not a JSON:API document. This endpoint
+    # takes `category_id` and rejects `category_ids`.
     assert api.last.body == {
         "summary": "Dishes",
         "category_id": 77,
@@ -182,7 +182,7 @@ async def test_get_messages_is_the_photo_feed(client, api):
     assert [m.caption for m in messages] == ["Beach day"]
     assert messages[0].asset_type == "photo"
     assert messages[0].created_at.year == 2026
-    # The page size is fixed at 30; only `page` does anything.
+    # The page size is always 30. Only `page` has an effect.
     assert api.last.query == {"page": "2"}
 
 
@@ -193,7 +193,7 @@ async def test_get_meal_recipes_resolves_its_category(client, api):
                 {
                     "type": "meal_recipe",
                     "id": "67098089",
-                    # The name is `summary`; there is no title field.
+                    # The name is in `summary`. There is no title field.
                     "attributes": {
                         "summary": "Milk & Cereal",
                         "description": "Ingredients:\n- Cereal\n- Milk\n",
@@ -227,8 +227,8 @@ async def test_create_meal_recipe_requires_a_category(client, api):
     )
 
     assert recipe.summary == "Tacos"
-    # Omitting meal_category_id is a bare 422 naming no field, so it is a
-    # positional argument rather than something to forget in **fields.
+    # If meal_category_id is missing, the API returns a 422 that does not name the
+    # field. For this reason, it is a required argument and not part of **fields.
     assert api.last.body == {
         "summary": "Tacos",
         "meal_category_id": "9354304",
@@ -254,7 +254,8 @@ async def test_complete_chore_uses_complete_not_completed(client, api):
 
     assert api.last.method == "PUT"
     assert api.last.path == f"/api/frames/{FRAME}/chores/9/completions"
-    # The API rejects "completed", and rejects category_id on this endpoint.
+    # The API rejects "completed". For an assigned chore, it also rejects
+    # category_id.
     assert api.last.body == {"status": "complete", "instance_date": "2025-08-25"}
 
 
@@ -265,8 +266,9 @@ async def test_uncomplete_chore_omits_instance_date_when_unset(client, api):
 
 
 async def test_completing_a_timed_chore_sends_instance_time(client, api):
-    # A date alone does not identify the occurrence of a chore that repeats at a
-    # time of day: the live API answers 422 instance_time can't be blank.
+    # If a chore has a time of day, the date does not fully identify the
+    # occurrence. Without the time, the API returns 422 instance_time can't be
+    # blank.
     api.queue({"data": {"type": "chore", "id": "9", "attributes": {}}})
     await client.complete_chore(FRAME, 9, instance_date="2026-08-09", instance_time="06:00")
     assert api.last.body == {
@@ -309,7 +311,7 @@ async def test_delete_chore_passes_apply_to(client, api):
 async def test_delete_chore_omits_apply_to_for_one_time_chores(client, api):
     api.queue(None, status=204)
     await client.delete_chore(FRAME, 9)
-    # A one-time chore is rejected outright if apply_to is present.
+    # For a one-time chore, the API rejects a request that contains apply_to.
     assert api.last.body is None
 
 
@@ -404,7 +406,7 @@ async def test_supplied_session_is_not_closed(api):
         assert not session.closed
 
 
-# --- request plumbing --------------------------------------------------------
+# --- request handling --------------------------------------------------------
 
 
 async def test_datetime_and_sequence_query_params(client, api):
@@ -440,16 +442,16 @@ async def test_empty_and_non_json_bodies(client, api):
         ({"error_description": "described"}, "described"),
         ({"error": "short"}, "short"),
         ({"message": "messaged"}, "messaged"),
-        # The per-field shape. The field name is half the message: "must be
-        # blank" on its own does not say which field, and that is exactly the
-        # case the chore completions endpoint returns.
+        # Errors about specific fields. The message must include the field name,
+        # because "must be blank" does not say which field is wrong. The chore
+        # completions endpoint returns this format.
         ({"errors": {"status": ["is not included in the list"]}}, "status is not included"),
         ({"errors": {"instance_date": ["must be blank"]}}, "instance_date must be blank"),
         (
             {"errors": {"summary": ["can't be blank"], "start": ["is invalid"]}},
             "summary can't be blank; start is invalid",
         ),
-        # A field whose complaint is not wrapped in a list.
+        # The error for a field is a string, not a list.
         ({"errors": {"base": "boom"}}, "base boom"),
         ({"errors": [42]}, "42"),
     ],
@@ -509,16 +511,16 @@ async def test_rename_device_goes_through_update_device(client, api):
 async def test_nightlight_colors_are_enumerated():
     from pyskylight.models import NightlightColor
 
-    # The set accepted by a live display; white, warm and purple are refused.
+    # A real display accepts these values. It rejects white, warm, and purple.
     assert NightlightColor.ALL == ("off", "red", "orange", "yellow", "green", "blue", "pink")
     assert NightlightColor.OFF in NightlightColor.ALL
 
 
 async def test_requests_are_logged_without_secrets(client, api, caplog):
-    """A debug log has to name the endpoint, and nothing that should stay private.
+    """The debug log must contain the endpoint, but no private data.
 
-    Without this the only trace of a failed request is its status, which is what
-    a downstream integration ends up reporting to its users.
+    Without the endpoint, the log shows only the status of a failed request. That
+    is not sufficient to find the problem.
     """
     caplog.set_level(logging.DEBUG, logger="pyskylight.client")
     api.queue({"data": []})
@@ -527,12 +529,12 @@ async def test_requests_are_logged_without_secrets(client, api, caplog):
 
     logged = [record.getMessage() for record in caplog.records]
     assert any(f"GET /api/frames/{FRAME}/categories -> 200" in line for line in logged)
-    # The bearer token travels in a header on every request.
+    # Every request has a header that contains the bearer token.
     assert not any("t0k3n" in line for line in logged)
 
 
 async def test_a_failing_request_is_logged_with_its_status(client, api, caplog):
-    """The status is logged before the error is raised, so both are in the log."""
+    """The client logs the status before it raises the error."""
     caplog.set_level(logging.DEBUG, logger="pyskylight.client")
     api.queue({"errors": ["boom"]}, status=500)
 

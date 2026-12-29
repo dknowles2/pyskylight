@@ -1,0 +1,17 @@
+# release-drafter.yml (the workflow) calculates the version, and gives it to
+# Release Drafter.
+name-template: "v$RESOLVED_VERSION"
+tag-template: "v$RESOLVED_VERSION"
+
+# The workflow finds the pull request numbers in these lines.
+change-template: "* $CHANGE_TITLE ($CHANGE_REFERENCE) $CHANGE_AUTHORS"
+
+categories:
+  - title: "Dependency updates"
+    when:
+      label: dependencies
+
+template: |
+  $CHANGES
+
+  **Full Changelog**: https://github.com/$OWNER/$REPOSITORY/compare/$PREVIOUS_TAG...v$RESOLVED_VERSION

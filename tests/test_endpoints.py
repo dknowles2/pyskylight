@@ -1,9 +1,8 @@
-"""Every public endpoint method issues exactly one well-formed request.
+"""Check that each public endpoint method sends exactly one valid request.
 
-This sweeps the client by introspection rather than listing methods by hand, so
-a newly added endpoint is covered the moment it exists. It catches the mistakes
-that unit tests for individual endpoints usually miss: a typo in an f-string
-path, a missing path segment, or the wrong HTTP verb.
+These tests find the methods of the client automatically, so they also test new
+endpoints. They find mistakes that the tests for one endpoint often miss: an
+error in an f-string path, a missing part of a path, or the wrong HTTP method.
 """
 
 import inspect
@@ -15,28 +14,28 @@ import pytest
 
 from pyskylight import Skylight, TokenAuth
 
-# Satisfies every return decoder: `data` as a lone resource still yields a
-# one-item list via Document.data_list, so list- and single-returning methods
-# are both happy with it.
+# This response works for all methods. `data` contains one resource, and
+# Document.data_list converts it to a list with one item. Thus, it works for
+# methods that return a list and for methods that return one object.
 GENERIC_PAYLOAD: dict[str, Any] = {
     "data": {"type": "thing", "id": "1", "attributes": {}},
     "meta": {},
     "included": [],
 }
 
-# Methods that are plumbing rather than endpoints.
+# Methods that do not call a specific endpoint.
 SKIP = {"close", "request"}
 
-# Arguments that cannot be guessed from the signature alone.
+# Arguments that the test cannot find from the method signature.
 OVERRIDES: dict[str, dict[str, Any]] = {
-    # Requires exactly one of before/after, both keyword-only and optional.
+    # Requires either before or after. Both are optional keyword arguments.
     "move_chore": {"after": "2"},
 }
 
-# Endpoints whose HTTP verb doesn't follow from the method name. These are
-# upstream quirks, verified against the live API.
+# Methods whose HTTP method does not match the method name. We tested these
+# against the real API.
 VERB_EXCEPTIONS = {
-    "update_reward_points": "POST",  # POST /reward_points awards points
+    "update_reward_points": "POST",  # POST /reward_points adds points
     "move_list_items_to_section": "PUT",  # PUT .../bulk_update_section
     "update_task_box_item": "PATCH",
     "update_alarm": "PATCH",
@@ -68,7 +67,7 @@ EXPECTED_METHOD = {
 
 
 def _value_for(name: str, annotation: Any) -> Any:
-    """Invent a plausible argument from a parameter's name and type."""
+    """Return a suitable argument for the name and type of a parameter."""
     origin = get_origin(annotation)
     if origin in (list, Sequence) or annotation in (Sequence, list):
         return ["1"]
@@ -89,8 +88,9 @@ def _value_for(name: str, annotation: Any) -> Any:
 
 
 def _call_args(func: Any) -> tuple[list[Any], dict[str, Any]]:
-    # eval_str resolves the string annotations that `from __future__ import
-    # annotations` leaves behind, so int params get ints and not "x".
+    # `from __future__ import annotations` changes annotations to strings.
+    # eval_str changes them back to types, so that int parameters get an int and
+    # not "x".
     signature = inspect.signature(func, eval_str=True)
     positional: list[Any] = []
     keywords: dict[str, Any] = {}
@@ -98,7 +98,7 @@ def _call_args(func: Any) -> tuple[list[Any], dict[str, Any]]:
         if name == "self" or param.kind is inspect.Parameter.VAR_KEYWORD:
             continue
         if param.default is not inspect.Parameter.empty:
-            continue  # optional: exercise the default
+            continue  # optional: use the default
         value = _value_for(name, param.annotation)
         if param.kind is inspect.Parameter.KEYWORD_ONLY:
             keywords[name] = value
@@ -119,7 +119,7 @@ ENDPOINTS = _endpoint_methods()
 
 
 def test_sweep_covers_the_whole_client():
-    """Guard against the sweep silently going empty."""
+    """Make sure that the tests found the endpoint methods."""
     assert len(ENDPOINTS) > 60, ENDPOINTS
 
 
@@ -146,7 +146,7 @@ async def test_endpoint_issues_one_well_formed_request(api, name):
 
 @pytest.mark.parametrize("name", [n for n in ENDPOINTS if n.startswith("get_")])
 async def test_get_endpoints_send_no_body(api, name):
-    """A GET with a JSON body is a sign of a copy-paste error."""
+    """A GET request must not have a JSON body. A body is probably a copy error."""
     async with Skylight(TokenAuth("t"), base_url=api.url) as client:
         method = getattr(client, name)
         positional, keywords = _call_args(method)

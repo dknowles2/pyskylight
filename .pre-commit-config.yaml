@@ -1,5 +1,5 @@
-# Run `uv run pre-commit install` once to enable these on every commit.
-# Everything here also runs in CI, so a bypassed hook still gets caught.
+# To run these hooks on every commit, run `uv run pre-commit install` once.
+# CI does the same checks, so it finds problems if you skip the hooks.
 default_install_hook_types: [pre-commit, commit-msg]
 
 repos:
@@ -26,8 +26,8 @@ repos:
   - repo: https://github.com/astral-sh/uv-pre-commit
     rev: 0.9.9
     hooks:
-      # Keeps uv.lock in step with pyproject.toml, so CI's frozen sync can't
-      # fail on a dependency change that was never locked.
+      # Updates uv.lock when pyproject.toml changes. CI does not update
+      # uv.lock, so it fails if the two files do not match.
       - id: uv-lock
 
   - repo: local
@@ -48,9 +48,10 @@ repos:
 
       - id: no-credentials
         name: no skylight credentials
-        # Development reads real credentials from ~/.skylight; make sure a copy
-        # of that file, a session cookie, or a live token never lands in a
-        # commit. Anchored so `self._password = password` is not a match.
+        # Development scripts read real credentials from ~/.skylight. This hook
+        # prevents a commit that contains a copy of that file, a session cookie,
+        # or a real token. The first pattern matches only at the start of a
+        # line, so that it does not match `self._password = password`.
         entry: |
           (?x)
           ^\s*(?:username|password)\s*=\s*[^\s"'\#] |

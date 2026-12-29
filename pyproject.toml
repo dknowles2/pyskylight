@@ -4,9 +4,9 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pyskylight"
-# Taken from the git tag by hatch-vcs, so cutting a release is just tagging.
-# A build from an untagged commit gets a .devN version derived from the last
-# tag, which is what makes an accidental publish from one obviously wrong.
+# hatch-vcs gets the version from the git tag. To make a release, add a tag.
+# If the commit has no tag, the version is based on the last tag and has a .devN
+# suffix. This suffix shows that the build is not a release.
 dynamic = ["version"]
 description = "Async Python client for the (unofficial) Skylight API"
 readme = "README.md"
@@ -55,7 +55,7 @@ target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "W", "D"]
-# __init__ and dunder methods are documented on the class itself.
+# The docstring of the class describes __init__ and the other special methods.
 ignore = ["D105", "D107"]
 
 [tool.ruff.lint.pydocstyle]
@@ -82,8 +82,9 @@ source = ["pyskylight"]
 branch = true
 
 [tool.coverage.report]
-# The suite is fully offline, so there is no excuse for untested lines; the
-# floor is set just under the current number to leave room for defensive code.
+# The tests do not use the network, so they can cover almost all lines. The
+# minimum is a little below the current coverage, because some code handles errors
+# that are difficult to test.
 fail_under = 97
 show_missing = true
 skip_covered = true

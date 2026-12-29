@@ -48,12 +48,12 @@ _LOGGER = logging.getLogger(__name__)
 
 __all__ = ["Skylight"]
 
-#: Decoded JSON from an endpoint whose response shape has not been captured yet.
+#: Decoded JSON from an endpoint whose response format we do not know yet.
 _JSON = Any
 
 
 def _fmt(value: Any) -> str:
-    """Render a query parameter the way the API expects it."""
+    """Convert a query parameter to the format that the API expects."""
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, datetime):
@@ -66,19 +66,19 @@ def _fmt(value: Any) -> str:
 
 
 def _params(**kwargs: Any) -> dict[str, str]:
-    """Drop ``None`` values and stringify the rest."""
+    """Remove ``None`` values and convert the other values to strings."""
     return {k: _fmt(v) for k, v in kwargs.items() if v is not None}
 
 
 def _as_list(value: Sequence[str] | str | None) -> list[str] | None:
-    """Normalize an RRULE argument to the list the API expects."""
+    """Convert an RRULE argument to a list, because the API expects a list."""
     if value is None:
         return None
     return [value] if isinstance(value, str) else list(value)
 
 
 def _body(**kwargs: Any) -> _JSON:
-    """Drop ``None`` values from a request body."""
+    """Remove ``None`` values from a request body."""
     return {k: v for k, v in kwargs.items() if v is not None}
 
 
@@ -88,18 +88,18 @@ class Skylight:
     Args:
         auth: Supplies the bearer token. See :class:`~pyskylight.auth.PasswordAuth`
             and :class:`~pyskylight.auth.TokenAuth`.
-        session: An existing :class:`aiohttp.ClientSession` to use. When omitted,
-            the client creates and owns one.
-        base_url: Override the API host. Useful for tests.
-        timeout: Total timeout, in seconds, for each request.
+        session: An existing :class:`aiohttp.ClientSession` to use. If you do
+            not supply one, the client creates its own and closes it.
+        base_url: Use a different API host. This is useful for tests.
+        timeout: Time limit for each request, in seconds.
 
     Example:
         >>> async with Skylight(PasswordAuth(email, password)) as skylight:
         ...     frames = await skylight.get_frames()
         ...     chores = await skylight.get_chores(frames[0].id)
 
-    Methods returning ``dict`` cover endpoints whose response shape has not been
-    captured yet; they hand back the decoded JSON untouched.
+    For some endpoints, we do not know the response format yet. The methods for
+    these endpoints return the decoded JSON without changes.
     """
 
     def __init__(
@@ -116,7 +116,7 @@ class Skylight:
         self._base_url = base_url.rstrip("/")
         self._timeout = aiohttp.ClientTimeout(total=timeout)
 
-    # ---------------------------------------------------------------- plumbing
+    # ---------------------------------------------------------------- requests
 
     async def __aenter__(self) -> Skylight:
         return self
@@ -130,7 +130,7 @@ class Skylight:
         await self.close()
 
     async def close(self) -> None:
-        """Close the session and auth handler this client owns."""
+        """Close the auth handler, and the session if this client created it."""
         if self._owns_session and self._session is not None and not self._session.closed:
             await self._session.close()
         if self._owns_session:
@@ -160,30 +160,30 @@ class Skylight:
         params: Mapping[str, str] | None = None,
         json: Any = None,
     ) -> Any:
-        """Make a raw authenticated request.
+        """Send an authenticated request to any API path.
 
         Args:
             method: HTTP method.
-            path: Path relative to the API host, e.g. ``/api/frames``.
-            params: Query parameters, already stringified.
-            json: Request body, serialized as JSON.
+            path: Path on the API host, for example ``/api/frames``.
+            params: Query parameters. The values must be strings.
+            json: Request body, which is sent as JSON.
 
         Returns:
-            The decoded JSON body, or ``None`` for empty responses.
+            The decoded JSON body, or ``None`` if the response is empty.
 
         Raises:
-            AuthenticationError: If the token was rejected and the auth handler
-                could not mint a new one.
-            NotAuthorizedError: On 401/403, after one refresh attempt.
+            AuthenticationError: If the API rejected the token and the auth handler
+                could not get a new one.
+            NotAuthorizedError: On 401/403, after one attempt to get a new token.
             NotFoundError: On 404.
             RateLimitError: On 429.
-            ApiError: On any other unsuccessful status.
+            ApiError: On any other error status.
         """
         token = await self._auth.access_token()
         result = await self._send(method, path, token, params, json)
         if result is not _RETRY:
             return result
-        # The token was rejected: refresh once, then let the error stand.
+        # The API rejected the token. Get a new token and try one more time.
         token = await self._auth.refresh()
         result = await self._send(method, path, token, params, json, allow_retry=False)
         return None if result is _RETRY else result
@@ -207,9 +207,9 @@ class Skylight:
             headers=self._headers(token),
             timeout=self._timeout,
         ) as resp:
-            # Method, path and status only. Bodies carry chore summaries and
-            # calendar entries, headers carry the bearer token, and none of that
-            # belongs in a log the user is about to paste into an issue.
+            # Do not log bodies or headers. Bodies contain private data, such as
+            # chores and calendar events. Headers contain the access token. Users
+            # paste this log into bug reports.
             _LOGGER.debug(
                 "%s %s -> %s in %dms",
                 method,
@@ -249,25 +249,25 @@ class Skylight:
     # ------------------------------------------------------------------- user
 
     async def get_user(self) -> User:
-        """Get the authenticated user's profile."""
+        """Get the profile of the user who is logged in."""
         return User.from_response(await self._get(f"{API_PREFIX}/user") or {})
 
     async def update_user(self, **fields: Any) -> _JSON:
-        """Update the authenticated user."""
+        """Update the user who is logged in."""
         return await self.request("PUT", f"{API_PREFIX}/user", json={"user": fields})
 
     async def update_user_profile(self, **fields: Any) -> _JSON:
-        """Update profile fields on the authenticated user."""
+        """Update profile fields of the user who is logged in."""
         return await self.request("PATCH", f"{API_PREFIX}/user/profile", json=fields)
 
     async def set_push_notifications(self, enabled: bool) -> _JSON:
-        """Toggle push notifications."""
+        """Turn push notifications on or off."""
         return await self.request(
             "PATCH", f"{API_PREFIX}/user/push_toggler", json={"enabled": enabled}
         )
 
     async def set_marketing_emails(self, enabled: bool) -> _JSON:
-        """Toggle marketing emails."""
+        """Turn marketing emails on or off."""
         return await self.request(
             "PATCH", f"{API_PREFIX}/user/klaviyo_toggler", json={"enabled": enabled}
         )
@@ -287,33 +287,33 @@ class Skylight:
     # ----------------------------------------------------------------- frames
 
     async def get_frames(self) -> list[Frame]:
-        """List every frame the user can access."""
+        """List all frames that the user can access."""
         return Frame.from_document(await self._get(f"{API_PREFIX}/frames"))
 
     async def get_frame(self, frame_id: str | int) -> Frame:
-        """Get a single frame."""
+        """Get one frame."""
         return Frame.one_from_document(await self._get(f"{API_PREFIX}/frames/{frame_id}"))
 
     async def get_calendar_frames(self) -> list[Frame]:
-        """List the frames the user can see the calendar for.
+        """List the frames whose calendar the user can see.
 
-        Despite the singular-looking path, this returns a collection of
+        The path looks singular, but the API returns a list of
         ``approved_viewer_frame`` resources.
         """
         return Frame.from_document(await self._get(f"{API_PREFIX}/frames/calendar"))
 
     async def get_photo_frames(self) -> list[Frame]:
-        """List the frames the user can see photos for."""
+        """List the frames whose photos the user can see."""
         return Frame.from_document(await self._get(f"{API_PREFIX}/frames/photo"))
 
     async def update_frame(self, frame_id: str | int, **fields: Any) -> _JSON:
         """Update frame settings.
 
         Warning:
-            Display settings do not belong here. Sending ``brightness``,
-            ``sleeps_at``, ``slideshow_speed``, ``show_caption`` and friends to
-            this endpoint returns ``200`` and changes nothing — verified against
-            a live frame. Use :meth:`update_device`, which does apply them.
+            Do not use this method for display settings such as ``brightness``,
+            ``sleeps_at``, ``slideshow_speed``, and ``show_caption``. The API
+            returns ``200`` but does not change them. We tested this on a real
+            frame. Use :meth:`update_device` instead.
         """
         return await self.request("PUT", f"{API_PREFIX}/frames/{frame_id}", json=fields)
 
@@ -321,26 +321,26 @@ class Skylight:
         """Rename a frame.
 
         Note:
-            Skylight refuses this for activated hardware, answering
-            ``422 Contact help@myskylight.com to rename this device``. It
-            succeeds for frames with no display attached.
+            You cannot rename a frame that has an activated display. The API
+            returns ``422 Contact help@myskylight.com to rename this device``.
+            You can rename a frame that has no display.
         """
         return await self.request(
             "PUT", f"{API_PREFIX}/frames/{frame_id}/rename", json={"name": name}
         )
 
     async def get_household_config(self, frame_id: str | int) -> _JSON:
-        """Get the frame's household configuration."""
+        """Get the household configuration of the frame."""
         return await self._get(f"{API_PREFIX}/frames/{frame_id}/household_config")
 
     async def update_household_config(self, frame_id: str | int, **fields: Any) -> _JSON:
-        """Update the frame's household configuration."""
+        """Update the household configuration of the frame."""
         return await self.request(
             "PATCH", f"{API_PREFIX}/frames/{frame_id}/household_config", json=fields
         )
 
     async def get_frame_users(self, frame_id: str | int) -> _JSON:
-        """List users with access to a frame."""
+        """List the users who have access to a frame."""
         return await self._get(f"{API_PREFIX}/frames/{frame_id}/users")
 
     # ------------------------------------------------------------- categories
@@ -366,10 +366,10 @@ class Skylight:
 
         Args:
             frame_id: The frame to create the profile on.
-            label: The profile's display name.
-            color: Hex color, e.g. ``"#00526D"``. Required and validated by the
-                API; :meth:`get_colors` returns the supported palette.
-            **attributes: Any other profile attributes, passed through as-is.
+            label: The name to show for the profile.
+            color: Hex color, for example ``"#00526D"``. The API accepts only the
+                colors that :meth:`get_colors` returns.
+            **attributes: Any other profile attributes, sent without changes.
         """
         return Category.one_from_document(
             await self.request(
@@ -410,10 +410,10 @@ class Skylight:
 
         Args:
             frame_id: The frame to query.
-            after: Earliest occurrence date (inclusive).
-            before: Latest occurrence date (inclusive).
-            include_late: Include overdue occurrences from before ``after``.
-            linked_to_profile: Restrict to chores linked to a family profile.
+            after: First date to include.
+            before: Last date to include.
+            include_late: Also include overdue occurrences from before ``after``.
+            linked_to_profile: Include only chores that are linked to a family profile.
         """
         return Chore.from_document(
             await self._get(
@@ -426,11 +426,11 @@ class Skylight:
         )
 
     async def get_all_chores(self, frame_id: str | int, **params: Any) -> ChoreGroups:
-        """Get every chore, bucketed by urgency.
+        """Get all chores, in groups that show when they are due.
 
-        This endpoint does not return a JSON:API document: chores arrive grouped
-        under ``late``, ``today``, ``today_timed``, ``any_day``, and ``future``,
-        with routines in a parallel structure. See
+        This endpoint does not return a JSON:API document. The groups are
+        ``late``, ``today``, ``today_timed``, ``any_day``, and ``future``.
+        Routines are separate, but have the same groups. See
         :class:`~pyskylight.models.ChoreGroups`.
         """
         return ChoreGroups.from_response(
@@ -461,16 +461,16 @@ class Skylight:
         Args:
             frame_id: The frame to create the chore on.
             summary: Chore title.
-            category_id: Family profile to assign the chore to. Required — the
-                API rejects a chore with no category (``422 Category is
-                required``). Use :meth:`create_chores` to assign several.
+            category_id: Family profile to assign the chore to. The API rejects a
+                chore with no category (``422 Category is required``). To assign
+                the chore to more than one profile, use :meth:`create_chores`.
             start: Start date.
-            start_time: Time of day, e.g. ``"10:00"``.
+            start_time: Time of day, for example ``"10:00"``.
             status: Initial status, usually ``"pending"``.
             recurring: Whether the chore repeats.
-            recurrence_set: One or more RRULE strings, e.g.
+            recurrence_set: One or more RRULE strings, for example
                 ``"RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO;WKST=SU"``.
-            **attributes: Any other chore attributes, passed through as-is.
+            **attributes: Any other chore attributes, sent without changes.
         """
         return Chore.one_from_document(
             await self.request(
@@ -508,13 +508,13 @@ class Skylight:
             summary: Chore title.
             category_ids: Family profiles to assign the chore to.
             start: Start date.
-            start_time: Time of day, e.g. ``"10:00"``.
+            start_time: Time of day, for example ``"10:00"``.
             recurring: Whether the chore repeats.
             recurrence_set: One or more RRULE strings.
-            **attributes: Any other chore attributes, passed through as-is.
+            **attributes: Any other chore attributes, sent without changes.
 
         Returns:
-            The created chores — one per profile.
+            The created chores, one for each profile.
         """
         return Chore.from_document(
             await self.request(
@@ -544,10 +544,10 @@ class Skylight:
 
         Args:
             frame_id: The frame the chore belongs to.
-            chore_id: The underlying chore id — :attr:`Chore.chore_id`, not the
-                per-occurrence :attr:`Chore.id`.
-            apply_to: Recurrence scope for a repeating chore. See
-                :class:`~pyskylight.models.ApplyTo`. Optional.
+            chore_id: The id of the chore. Use :attr:`Chore.chore_id`, not
+                :attr:`Chore.id`, which is the id of one occurrence.
+            apply_to: Which occurrences of a recurring chore to update. Optional.
+                See :class:`~pyskylight.models.ApplyTo`.
             **fields: Chore fields to change.
         """
         return Chore.one_from_document(
@@ -565,11 +565,11 @@ class Skylight:
 
         Args:
             frame_id: The frame the chore belongs to.
-            chore_id: The underlying chore id.
-            apply_to: Recurrence scope, for repeating chores only. See
-                :class:`~pyskylight.models.ApplyTo`. Must be left unset for
-                one-time chores, which the API rejects with ``400 one-time
-                chores should not have a value for apply_to``.
+            chore_id: The id of the chore (:attr:`Chore.chore_id`).
+            apply_to: Which occurrences of a recurring chore to delete. See
+                :class:`~pyskylight.models.ApplyTo`. Do not set this for a
+                one-time chore. If you do, the API returns ``400 one-time chores
+                should not have a value for apply_to``.
         """
         await self.request(
             "DELETE",
@@ -585,17 +585,17 @@ class Skylight:
         before: str | int | None = None,
         after: str | int | None = None,
     ) -> _JSON:
-        """Reorder a chore relative to another one.
+        """Move a chore to a position before or after another chore.
 
-        Position is expressed as a neighbour, not an index: pass exactly one of
-        ``before`` or ``after``. The API rejects anything else with
+        Pass ``before`` or ``after``, but not both. The API does not accept an
+        index. It rejects other values with
         ``422 position must include at least one of `before` or `after```.
 
         Args:
             frame_id: The frame the chore belongs to.
             chore_id: The chore to move.
-            before: Place it immediately before this chore id.
-            after: Place it immediately after this chore id.
+            before: Put the chore immediately before the chore with this id.
+            after: Put the chore immediately after the chore with this id.
         """
         if (before is None) == (after is None):
             raise ValueError("pass exactly one of `before` or `after`")
@@ -620,28 +620,29 @@ class Skylight:
 
         Args:
             frame_id: The frame the chore belongs to.
-            chore_id: The underlying chore id — :attr:`Chore.chore_id`.
-            status: ``"complete"`` or ``"pending"``. See
-                :class:`~pyskylight.models.ChoreStatus`; note the API accepts
-                ``"complete"``, not ``"completed"``.
-            instance_date: Which occurrence to act on. Required for recurring
-                chores (``422 instance_date can't be blank``) and rejected for
-                one-time ones (``422 instance_date must be blank``).
-            instance_time: Which occurrence to act on when the chore has a time
-                of day — pass :attr:`~pyskylight.models.Chore.start_time`
-                unchanged, in ``"HH:MM"``. A date alone does not identify the
-                occurrence of a timed chore, and omitting this is
-                ``422 instance_time can't be blank``.
-            **fields: Any other completion fields, passed through as-is.
+            chore_id: The id of the chore (:attr:`Chore.chore_id`).
+            status: ``"complete"`` or ``"pending"``. The API does not accept
+                ``"completed"``. See :class:`~pyskylight.models.ChoreStatus`.
+            instance_date: Date of the occurrence. This is required for a
+                recurring chore (``422 instance_date can't be blank``). It is not
+                allowed for a one-time chore (``422 instance_date must be
+                blank``).
+            instance_time: Time of the occurrence, as ``"HH:MM"``. This is
+                required if the chore has a time of day, because the date does
+                not fully identify the occurrence. Pass
+                :attr:`~pyskylight.models.Chore.start_time` without changes. If
+                it is missing, the API returns ``422 instance_time can't be
+                blank``.
+            **fields: Any other completion fields, sent without changes.
 
         Note:
-            Whether ``category_id`` belongs here depends on the chore, and
-            getting it wrong is a 422 either way:
+            The type of chore determines if you must send ``category_id``. If this
+            is wrong, the API returns a 422:
 
-            * An **assigned** chore rejects it. The completion is credited to
-              the chore's own category automatically.
-            * An **up-for-grabs** chore requires it — that is how the API
-              records who claimed the chore, since it belongs to nobody. See
+            * For an **assigned** chore, do not send it. The API uses the
+              category of the chore.
+            * For an **up-for-grabs** chore, you must send it. The chore belongs
+              to nobody, so the API must record who did it. See
               :attr:`~pyskylight.models.Chore.up_for_grabs`.
         """
         return Chore.one_from_document(
@@ -670,10 +671,12 @@ class Skylight:
 
         Args:
             frame_id: The frame the chore belongs to.
-            chore_id: The underlying chore id.
-            instance_date: Required for recurring chores, rejected for one-time.
-            instance_time: Required for a chore with a time of day. Pass
-                :attr:`~pyskylight.models.Chore.start_time` unchanged.
+            chore_id: The id of the chore (:attr:`Chore.chore_id`).
+            instance_date: Date of the occurrence. This is required for a
+                recurring chore, and not allowed for a one-time chore.
+            instance_time: Time of the occurrence. This is required if the chore
+                has a time of day. Pass
+                :attr:`~pyskylight.models.Chore.start_time` without changes.
             **fields: Any other completion fields.
         """
         return await self.set_chore_status(
@@ -698,10 +701,12 @@ class Skylight:
 
         Args:
             frame_id: The frame the chore belongs to.
-            chore_id: The underlying chore id.
-            instance_date: Required for recurring chores, rejected for one-time.
-            instance_time: Required for a chore with a time of day. Pass
-                :attr:`~pyskylight.models.Chore.start_time` unchanged.
+            chore_id: The id of the chore (:attr:`Chore.chore_id`).
+            instance_date: Date of the occurrence. This is required for a
+                recurring chore, and not allowed for a one-time chore.
+            instance_time: Time of the occurrence. This is required if the chore
+                has a time of day. Pass
+                :attr:`~pyskylight.models.Chore.start_time` without changes.
             **fields: Any other completion fields.
         """
         return await self.set_chore_status(
@@ -716,7 +721,7 @@ class Skylight:
     # --------------------------------------------------------------- task box
 
     async def get_task_box_items(self, frame_id: str | int) -> list[TaskBoxItem]:
-        """List items in the frame's task box (inbox)."""
+        """List the items in the task box (inbox) of the frame."""
         return TaskBoxItem.from_document(
             await self._get(f"{API_PREFIX}/frames/{frame_id}/task_box/items")
         )
@@ -779,13 +784,13 @@ class Skylight:
     async def get_lists(self, frame_id: str | int) -> list[SkylightList]:
         """List the frame's grocery and to-do lists.
 
-        The list resources carry item ids but not the items themselves; call
-        :meth:`get_list` for a list's contents.
+        The result contains the ids of the items, but not the items. To get the
+        items of a list, call :meth:`get_list`.
         """
         return SkylightList.from_document(await self._get(f"{API_PREFIX}/frames/{frame_id}/lists"))
 
     async def get_list(self, frame_id: str | int, list_id: str | int) -> SkylightList:
-        """Get a list, with its items and sections resolved."""
+        """Get a list, including its items and sections."""
         payload = await self._get(f"{API_PREFIX}/frames/{frame_id}/lists/{list_id}")
         document = Document(payload)
         sections = document.meta.get("sections")
@@ -809,10 +814,10 @@ class Skylight:
             frame_id: The frame to create the list on.
             label: List name.
             kind: ``"shopping"`` or ``"to_do"``. See
-                :class:`~pyskylight.models.ListKind`. Required by the API.
-            color: Hex color, e.g. ``"#00526D"``. Required and validated;
-                :meth:`get_colors` returns the supported palette.
-            **attributes: Any other list attributes, passed through as-is.
+                :class:`~pyskylight.models.ListKind`.
+            color: Hex color, for example ``"#00526D"``. The API accepts only the
+                colors that :meth:`get_colors` returns.
+            **attributes: Any other list attributes, sent without changes.
         """
         return SkylightList.one_from_document(
             await self.request(
@@ -839,7 +844,7 @@ class Skylight:
         await self.request("DELETE", f"{API_PREFIX}/frames/{frame_id}/lists/{list_id}")
 
     async def get_list_items(self, frame_id: str | int, list_id: str | int) -> list[ListItem]:
-        """List a list's items."""
+        """Get the items in a list."""
         return ListItem.from_document(
             await self._get(f"{API_PREFIX}/frames/{frame_id}/lists/{list_id}/list_items")
         )
@@ -902,7 +907,7 @@ class Skylight:
     async def delete_list_items(
         self, frame_id: str | int, list_id: str | int, item_ids: Sequence[str | int]
     ) -> None:
-        """Bulk delete list items."""
+        """Delete more than one list item."""
         await self.request(
             "DELETE",
             f"{API_PREFIX}/frames/{frame_id}/lists/{list_id}/list_items/bulk_destroy",
@@ -930,7 +935,7 @@ class Skylight:
         item_ids: Sequence[str | int],
         section: str,
     ) -> _JSON:
-        """Bulk move list items into a section."""
+        """Move one or more list items to a section."""
         return await self.request(
             "PUT",
             f"{API_PREFIX}/frames/{frame_id}/lists/{list_id}/list_items/bulk_update_section",
@@ -952,10 +957,11 @@ class Skylight:
 
         Args:
             frame_id: The frame to query.
-            date_min: Start of the range (required by the API).
-            date_max: End of the range (required by the API).
-            timezone: IANA timezone name used to resolve all-day boundaries.
-            include: Related resources to side-load, e.g.
+            date_min: Start of the range.
+            date_max: End of the range.
+            timezone: IANA time zone name, for example ``"America/Los_Angeles"``. The API
+                uses it to find the start and end of all-day events.
+            include: Related resources to include in the response, for example
                 ``["categories", "calendar_account"]``.
         """
         return CalendarEvent.from_document(
@@ -1005,9 +1011,9 @@ class Skylight:
 
         Args:
             frame_id: The frame to query.
-            timezone: IANA timezone name. Required by the API — a missing value
-                is rejected with ``422 Timezone is required``. The frame's own
-                :attr:`Frame.timezone` is the usual choice.
+            timezone: IANA time zone name. You can usually pass
+                :attr:`Frame.timezone`. If it is missing, the API returns
+                ``422 Timezone is required``.
         """
         return CalendarEvent.from_document(
             await self._get(
@@ -1017,7 +1023,7 @@ class Skylight:
         )
 
     async def get_source_calendars(self, frame_id: str | int) -> list[SourceCalendar]:
-        """List calendars synced into a frame."""
+        """List the calendars that are synced to a frame."""
         return SourceCalendar.from_document(
             await self._get(f"{API_PREFIX}/frames/{frame_id}/source_calendars")
         )
@@ -1073,7 +1079,7 @@ class Skylight:
     # ---------------------------------------------------------------- devices
 
     async def get_devices(self, frame_id: str | int) -> list[Device]:
-        """List physical devices registered to a frame."""
+        """List the physical devices that belong to a frame."""
         return Device.from_document(await self._get(f"{API_PREFIX}/frames/{frame_id}/devices"))
 
     async def get_device(self, frame_id: str | int, device_id: str | int) -> Device:
@@ -1087,29 +1093,29 @@ class Skylight:
     ) -> Device:
         """Change settings on a physical display.
 
-        This is where display settings live. ``PUT /api/frames/{id}`` accepts
-        the same field names and returns ``200``, but silently applies nothing —
-        see :meth:`update_frame`.
+        Use this method for display settings. ``PUT /api/frames/{id}`` accepts the
+        same fields and returns ``200``, but does not change them. See
+        :meth:`update_frame`.
 
-        Verified writable against a live display: ``brightness``, ``nightlight``,
+        We changed these fields on a real display: ``brightness``, ``nightlight``,
         ``nightlight_brightness``, ``sleep_sound_volume``, ``sleeps_at``,
         ``wakes_at``, ``slideshow_speed``, ``show_caption``, ``blur_effect``,
         ``side_by_side``, ``show_heart``, and ``name``.
 
-        ``nightlight_color`` is an enum — see
-        :class:`~pyskylight.models.NightlightColor`. ``sleep_mode`` accepts only
-        its current value; anything else returns a 500.
+        ``nightlight_color`` accepts only the values in
+        :class:`~pyskylight.models.NightlightColor`. In our tests, ``sleep_mode``
+        accepted only its current value. Other values returned a 500.
 
         Warning:
-            Writable is not the same as supported. The ``nightlight*`` and
-            ``sleep_sound*`` fields are Skylight Buddy settings, and a calendar
-            display still returns them, accepts writes, persists them, and
-            validates the colour enum — a ``200`` here proves only that the
-            server stored the value. Unlike :meth:`create_alarm`, nothing is
-            rejected. Skylight's own client offers these controls only for a
-            device whose ``role`` is ``"buddy"``, and never touches
-            ``nightlight_color`` at all. Gate on :attr:`Device.role`; see
-            ``docs/api-notes.md``.
+            The API can accept a setting that the device does not use. Only a
+            Skylight Buddy uses the ``nightlight*`` and ``sleep_sound*`` fields.
+            But for a calendar display, the API also returns these fields, stores
+            new values, and checks that the color is valid. A ``200`` means only
+            that the server stored the value. In contrast, :meth:`create_alarm`
+            fails for a device that is not a Buddy. The Skylight app offers these
+            settings only if ``role`` is ``"buddy"``, and does not use
+            ``nightlight_color``. Check :attr:`Device.role` before you use these
+            fields. See ``docs/api-notes.md``.
 
         Args:
             frame_id: The frame the device belongs to.
@@ -1133,7 +1139,7 @@ class Skylight:
         await self.request("DELETE", f"{API_PREFIX}/frames/{frame_id}/devices/{device_id}")
 
     async def get_alarms(self, frame_id: str | int, device_id: str | int) -> list[Alarm]:
-        """List alarms configured on a device."""
+        """List the alarms on a device."""
         return Alarm.from_document(
             await self._get(f"{API_PREFIX}/frames/{frame_id}/devices/{device_id}/alarms")
         )
@@ -1142,10 +1148,10 @@ class Skylight:
         """Create an alarm on a device.
 
         Warning:
-            Alarms are a Skylight Buddy feature. On a calendar display this
-            returns ``422 Device must be a buddy device`` regardless of the
-            body — the check runs before field validation, so the accepted
-            fields are unknown. Verified against a ``15-CAL-2.0``.
+            Only a Skylight Buddy has alarms. For a calendar display, the API
+            returns ``422 Device must be a buddy device`` for any body. It checks
+            the device before it checks the fields, so we could not test which
+            fields it accepts. We tested this on a ``15-CAL-2.0``.
         """
         return await self.request(
             "POST", f"{API_PREFIX}/frames/{frame_id}/devices/{device_id}/alarms", json=fields
@@ -1183,7 +1189,7 @@ class Skylight:
 
         Args:
             frame_id: The frame to query.
-            redeemed_at_min: Only include rewards redeemed at or after this time.
+            redeemed_at_min: Include only rewards that were redeemed at or after this time.
         """
         return Reward.from_document(
             await self._get(
@@ -1210,13 +1216,13 @@ class Skylight:
         Args:
             frame_id: The frame to create the reward on.
             name: Reward name.
-            point_value: Points needed to redeem it.
-            category_ids: Profiles the reward applies to. Required — the API
-                rejects a missing list with ``422 Category ids is required``.
-            **fields: Any other reward fields, passed through as-is.
+            point_value: Number of points that the reward costs.
+            category_ids: Profiles that can get the reward. If the list is missing,
+                the API returns ``422 Category ids is required``.
+            **fields: Any other reward fields, sent without changes.
 
         Returns:
-            The created rewards — one per profile.
+            The created rewards, one for each profile.
         """
         return Reward.from_document(
             await self.request(
@@ -1254,13 +1260,13 @@ class Skylight:
     async def unredeem_reward(
         self, frame_id: str | int, reward_id: str | int, **fields: Any
     ) -> _JSON:
-        """Undo a reward redemption."""
+        """Undo the redemption of a reward."""
         return await self.request(
             "POST", f"{API_PREFIX}/frames/{frame_id}/rewards/{reward_id}/unredeem", json=fields
         )
 
     async def get_reward_points(self, frame_id: str | int) -> list[RewardPoint]:
-        """Get per-profile reward point balances.
+        """Get the reward point balance of each profile.
 
         This endpoint returns a plain JSON array, not a JSON:API document.
         """
@@ -1271,14 +1277,14 @@ class Skylight:
     async def update_reward_points(
         self, frame_id: str | int, category_ids: Sequence[str | int], points: int, **fields: Any
     ) -> _JSON:
-        """Award or adjust reward points for one or more profiles.
+        """Add or subtract reward points for one or more profiles.
 
         Args:
             frame_id: The frame to update.
-            category_ids: Profiles to credit. Required — the API rejects a
-                missing list with ``422 Category ids is required``.
-            points: Points to add. Negative values subtract.
-            **fields: Any other fields, passed through as-is.
+            category_ids: Profiles to update. If the list is missing, the API
+                returns ``422 Category ids is required``.
+            points: Points to add. To subtract points, use a negative number.
+            **fields: Any other fields, sent without changes.
         """
         return await self.request(
             "POST",
@@ -1295,15 +1301,17 @@ class Skylight:
 
         Args:
             frame_id: The frame to query.
-            after: Earliest date to include.
-            before: Upper bound, which behaves as midnight UTC on that date
-                rather than as an inclusive day — pass the day *after* the last
-                one you want. Both bounds are required by the API, which rejects
-                a missing one with ``422 After/Before is required``.
+            after: First date to include.
+            before: End of the range: midnight UTC at the start of this date. The
+                range does not include this date, so pass the day *after* the
+                last day that you want.
+
+        If ``after`` or ``before`` is missing, the API returns
+        ``422 After/Before is required``.
 
         Note:
-            Delivered nudges are not cleaned up, so this is a history as well as
-            a schedule.
+            The API does not delete nudges after it delivers them. The result
+            contains past and future nudges.
         """
         return Nudge.from_document(
             await self._get(f"{API_PREFIX}/frames/{frame_id}/nudges", after=after, before=before)
@@ -1317,34 +1325,36 @@ class Skylight:
         category_ids: Sequence[str | int],
         **fields: Any,
     ) -> Nudge:
-        """Create a nudge — a spoken reminder played on the frame.
+        """Create a nudge, which is a spoken reminder that the frame plays.
 
         Args:
             frame_id: The frame to create the nudge on.
-            body: What the nudge says. Required (``422 Body can't be blank``).
-            deliver_at: When to play it. Required (``422 Deliver at can't be
-                blank``), but not otherwise validated: a time in the past is
-                accepted without complaint.
-            category_ids: Profiles the nudge is for. Required; an empty list is
-                ``422 Category ids is required``.
-            **fields: Any other nudge fields — ``recurring``, ``rrule``,
+            body: The text to say. It must not be empty (``422 Body can't be
+                blank``).
+            deliver_at: When to play the nudge. It must not be empty
+                (``422 Deliver at can't be blank``). The API also accepts a time
+                in the past.
+            category_ids: Profiles that the nudge is for. If the list is empty,
+                the API returns ``422 Category ids is required``.
+            **fields: Any other nudge fields: ``recurring``, ``rrule``,
                 ``recurring_until``, ``voice_kind``, ``audio_url``.
 
         Note:
-            The speech is rendered in the cloud: the returned nudge has a null
-            ``audio_url``, which fills in with a presigned MP3 URL within about
-            ten seconds. ``voice_kind`` defaults to ``kirk_voice``; an unknown
-            value returns a 500 rather than a validation error, and no endpoint
-            lists the valid voices.
+            The Skylight server creates the audio. At first, ``audio_url`` is
+            null. After about ten seconds, it contains the URL of an MP3 file.
+            The URL expires.
+
+            The default ``voice_kind`` is ``kirk_voice``. If the value is
+            unknown, the API returns a 500. No endpoint lists the valid voices.
 
         Warning:
-            A calendar display never plays a nudge. Two sent to a real
-            ``15-CAL-2.0`` — one for the current moment, one scheduled ahead —
-            were created, rendered, and listed, and neither was ever heard. This
-            looks like the Skylight Buddy split that alarms make explicit, except
-            that nudges hang off the frame rather than a device, so there is
-            nothing to reject the write. Success here says the resource exists,
-            not that anyone will hear it.
+            A calendar display does not play nudges. We sent two nudges to a real
+            ``15-CAL-2.0``, one for the current time and one for a later time.
+            The API created both nudges and their audio, but the display did not
+            play them. Probably only a Skylight Buddy can play nudges. A nudge
+            belongs to the frame, not to a device, so the API cannot reject it as
+            it rejects an alarm. If this method succeeds, the nudge exists, but
+            it is possible that nobody will hear it.
         """
         return Nudge.one_from_document(
             await self.request(
@@ -1372,14 +1382,14 @@ class Skylight:
     # ------------------------------------------------------ photos & messages
 
     async def get_messages(self, frame_id: str | int, **params: Any) -> list[Message]:
-        """List the frame's photo feed, newest first.
+        """List the photos on the frame, with the newest first.
 
         Args:
             frame_id: The frame to query.
-            **params: Query parameters. ``page`` selects a page; the size is
-                fixed at 30 and is not negotiable — ``per_page`` and ``limit``
-                are both accepted and ignored. The response's
-                ``meta.num_pages`` says how many there are.
+            **params: Query parameters. Use ``page`` to select a page. Each page
+                has 30 photos, and you cannot change this. The API ignores
+                ``per_page`` and ``limit``. In the response of the API,
+                ``meta.num_pages`` is the number of pages.
         """
         return Message.from_document(
             await self._get(f"{API_PREFIX}/frames/{frame_id}/messages", **params)
@@ -1415,7 +1425,7 @@ class Skylight:
         Args:
             frame_id: The frame to create the album on.
             title: Album title. The field is ``title``, not ``name``.
-            **fields: Any other album fields, passed through as-is.
+            **fields: Any other album fields, sent without changes.
         """
         return await self.request(
             "POST", f"{API_PREFIX}/frames/{frame_id}/albums", json=_body(title=title, **fields)
@@ -1428,13 +1438,13 @@ class Skylight:
     # ------------------------------------------------------------------ meals
 
     async def get_meal_categories(self, frame_id: str | int) -> list[MealCategory]:
-        """List the meal planner's slots — Breakfast, Lunch, Dinner, Snack."""
+        """List the meal planner categories: Breakfast, Lunch, Dinner, Snack."""
         return MealCategory.from_document(
             await self._get(f"{API_PREFIX}/frames/{frame_id}/meals/categories")
         )
 
     async def get_meal_recipes(self, frame_id: str | int) -> list[Recipe]:
-        """List recipes, with their meal categories side-loaded."""
+        """List the recipes, including the meal category of each one."""
         return Recipe.from_document(
             await self._get(
                 f"{API_PREFIX}/frames/{frame_id}/meals/recipes", include="meal_category"
@@ -1448,11 +1458,12 @@ class Skylight:
 
         Args:
             frame_id: The frame to create the recipe on.
-            summary: The recipe's name — the API has no ``title`` field.
-            meal_category_id: Which planner slot it belongs to. Required; without
-                it the call is a bare ``422`` naming no field.
-            **fields: Any other recipe fields — chiefly ``description``, the free
-                text holding both ingredients and method.
+            summary: The name of the recipe. The API has no ``title`` field.
+            meal_category_id: The meal category of the recipe. If it is missing,
+                the API returns a ``422`` that does not name the field.
+            **fields: Any other recipe fields. The most important one is
+                ``description``, the text that contains the ingredients and the
+                instructions.
         """
         return Recipe.one_from_document(
             await self.request(
@@ -1464,22 +1475,22 @@ class Skylight:
         )
 
     async def add_recipe_to_grocery_list(self, frame_id: str | int, recipe_id: str | int) -> _JSON:
-        """Add a recipe's ingredients to the frame's default grocery list.
+        """Add the ingredients of a recipe to the default grocery list of the frame.
 
         Returns:
-            The recipe, with the queued job's id under
-            ``meta.auto_creation_intent_id``.
+            The recipe. ``meta.auto_creation_intent_id`` is the id of the task
+            that adds the ingredients.
 
         Note:
-            The work happens **after** the response. Skylight parses the
-            ingredients out of the free-text ``description`` server-side, and the
-            items appear on the list a few seconds later — about ten in
-            practice. A caller that re-reads the list immediately sees nothing.
+            The items are added **after** the response. The Skylight server finds
+            the ingredients in the text of ``description``. The items are on the
+            list after about ten seconds. If you read the list immediately, you
+            will not see them.
 
         Warning:
-            The destination is not a choice. Ingredients always land on the list
-            whose :attr:`~pyskylight.models.SkylightList.default_grocery_list` is
-            set, verified on a frame carrying two shopping lists: the second
+            You cannot choose the list. The ingredients always go to the list that
+            has :attr:`~pyskylight.models.SkylightList.default_grocery_list` set.
+            We tested this on a frame with two shopping lists, and the second list
             stayed empty.
         """
         return await self.request(
@@ -1490,12 +1501,12 @@ class Skylight:
     async def get_meal_sittings(
         self, frame_id: str | int, date_min: date | str, date_max: date | str
     ) -> _JSON:
-        """Get meal plan slots in a date range.
+        """Get the planned meals in a date range.
 
         Args:
             frame_id: The frame to query.
-            date_min: Start of the range. Required by the API — a missing value
-                is rejected with ``422 Date min is required``.
+            date_min: Start of the range. If it is missing, the API returns
+                ``422 Date min is required``.
             date_max: End of the range.
         """
         return await self._get(
@@ -1511,7 +1522,7 @@ class Skylight:
         return await self._get(f"{API_PREFIX}/activities")
 
     async def get_colors(self) -> _JSON:
-        """Get the color palette used for profiles and lists."""
+        """Get the colors that you can use for profiles and lists."""
         return await self._get(f"{API_PREFIX}/colors")
 
     async def get_avatars(self) -> _JSON:
@@ -1520,7 +1531,7 @@ class Skylight:
 
 
 class _Retry:
-    """Sentinel telling :meth:`Skylight.request` to refresh and try again."""
+    """Special value that tells :meth:`Skylight.request` to get a new token and retry."""
 
     __slots__ = ()
 
@@ -1529,21 +1540,20 @@ _RETRY = _Retry()
 
 
 def _flatten_errors(errors: Any) -> list[str]:
-    """Reduce an ``errors`` payload to a flat list of readable strings.
+    """Convert the ``errors`` value of a response to a list of strings.
 
-    The API uses two shapes and does not say which it will pick. A whole-request
-    complaint arrives as a list::
+    The API uses two formats. If the error is about the whole request, the value
+    is a list::
 
         {"errors": ["only repeating chores can be skipped"]}
 
-    while a per-field one arrives as a mapping of field to complaints, which is
-    what the chore completions endpoint returns::
+    If the error is about specific fields, the value is an object. For example,
+    the chore completions endpoint returns this::
 
         {"errors": {"instance_date": ["must be blank"]}}
 
-    The field name is the useful half of that second shape — "must be blank"
-    alone says nothing — so it is kept, joined to its message the way the
-    sentence reads.
+    In the second format, the message has no meaning without the field name. For
+    this reason, this function puts the field name before the message.
     """
     if isinstance(errors, dict):
         return [
