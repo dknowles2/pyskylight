@@ -47,7 +47,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from types import TracebackType
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import parse_qs, urljoin, urlsplit
 
 import aiohttp
@@ -67,6 +67,7 @@ from .exceptions import (
     AuthenticationError,
     ChallengeExpiredError,
     InvalidVerificationCodeError,
+    RateLimitError,
     TermsAcceptanceRequiredError,
     VerificationRequiredError,
 )
@@ -95,6 +96,8 @@ _TOKEN_NAME_RE = re.compile(r"""\bname\s*=\s*["']authenticity_token["']""", re.I
 _VALUE_RE = re.compile(r"""\bvalue\s*=\s*["']([^"']*)["']""", re.IGNORECASE)
 _PASSWORD_FIELD_RE = re.compile(r"""\bname\s*=\s*["']password["']""", re.IGNORECASE)
 _CODE_RE = re.compile(r"[0-9]{6}")
+
+_PasswordAuthT = TypeVar("_PasswordAuthT", bound="PasswordAuth")
 
 
 def _pkce_pair() -> tuple[str, str]:
@@ -213,7 +216,7 @@ class PasswordAuth(Auth):
         """The current token set, if a login has happened."""
         return self._token
 
-    async def __aenter__(self) -> PasswordAuth:
+    async def __aenter__(self: _PasswordAuthT) -> _PasswordAuthT:
         return self
 
     async def __aexit__(
@@ -425,10 +428,14 @@ class PasswordAuth(Auth):
                 detail = ""
                 if isinstance(body, dict):
                     detail = str(body.get("error_description") or body.get("error") or "")
-                raise AuthenticationError(
-                    f"token endpoint returned HTTP {resp.status}"
-                    + (f": {detail}" if detail else "")
+                message = f"token endpoint returned HTTP {resp.status}" + (
+                    f": {detail}" if detail else ""
                 )
+                if resp.status == 429:
+                    raise RateLimitError(resp.status, message)
+                if resp.status >= 500:
+                    raise ApiError(resp.status, message)
+                raise AuthenticationError(message)
 
         access_token = body.get("access_token")
         if not access_token:
@@ -540,7 +547,7 @@ class SkylightAuth(PasswordAuth):
         try:
             page, landed = await self._get(session, f"{self._base_url}{_SIGN_IN_FORM}")
             if page is None:
-                raise AuthenticationError(f"the sign-in page redirected to {landed}")
+                raise AuthenticationError(f"the sign-in page redirected to {_bare(landed)}")
             status, path, body = await self._post(
                 session,
                 "/auth/session",
@@ -585,6 +592,8 @@ class SkylightAuth(PasswordAuth):
 
     def _path(self, location: str, base: str) -> str:
         """Return a same-origin redirect's path; refuse any other redirect."""
+        if not location:
+            raise AuthenticationError("sign-in redirect carried no Location header")
         target = urlsplit(urljoin(base, location))
         origin = urlsplit(self._base_url)
         if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
@@ -655,6 +664,8 @@ class SkylightAuth(PasswordAuth):
                 url, params=params, allow_redirects=False, timeout=self._timeout
             ) as resp:
                 location = resp.headers.get("Location", "")
+                if resp.status >= 500:
+                    raise ApiError(resp.status, f"/oauth/authorize returned HTTP {resp.status}")
                 if resp.status not in _REDIRECT_STATUSES or not location:
                     raise AuthenticationError(
                         f"/oauth/authorize answered HTTP {resp.status} without a code"
@@ -717,6 +728,8 @@ class LoginChallenge:
             TermsAcceptanceRequiredError: If Skylight wants its updated terms
                 accepted first. The challenge is closed.
         """
+        if self._session.closed:
+            raise ChallengeExpiredError("this login challenge is already closed")
         code = re.sub(r"\s+", "", code or "")
         if not _CODE_RE.fullmatch(code):
             raise InvalidVerificationCodeError("the code Skylight emails is six digits")
@@ -747,10 +760,12 @@ class LoginChallenge:
         # Verified live, a right code lands on /auth/session/success. Any other
         # same-origin landing is tried too: if the session is signed in,
         # authorize hands out a code; if not, it says so.
-        token = await auth._authorize(self._session)
-        async with auth._lock:
-            auth._accept(token)
-        await self.close()
+        try:
+            token = await auth._authorize(self._session)
+            async with auth._lock:
+                auth._accept(token)
+        finally:
+            await self.close()
         return token
 
     async def resend(self) -> None:
@@ -760,6 +775,8 @@ class LoginChallenge:
             ChallengeExpiredError: If Skylight ended the sign-in. The challenge
                 is closed; start again with :meth:`SkylightAuth.start_login`.
         """
+        if self._session.closed:
+            raise ChallengeExpiredError("this login challenge is already closed")
         await self._reload_form(f"{self._auth._base_url}{_CHALLENGE}/start?resend=true")
 
     async def _reload_form(self, url: str) -> None:

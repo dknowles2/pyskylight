@@ -26,6 +26,7 @@ from pyskylight.exceptions import (
     AuthenticationError,
     ChallengeExpiredError,
     InvalidVerificationCodeError,
+    RateLimitError,
     TermsAcceptanceRequiredError,
     VerificationRequiredError,
 )
@@ -54,6 +55,7 @@ class FakeSkylight:
     after_code: str | None = None
     submit_status: int | None = None
     authorize_status: int | None = None
+    token_status: int | None = None
     authorize_error: str | None = None
     authorize_state: str | None = None
     authorize_detours: int = 0
@@ -116,7 +118,7 @@ class FakeSkylight:
     async def sign_in_form(self, request):
         if self.form_status:
             return web.Response(status=self.form_status, text="Service Unavailable")
-        if self.form_redirect:
+        if self.form_redirect is not None:
             return self._redirect(self.form_redirect)
         response = self._sign_in_page(meta_only=self.meta_token_only)
         response.set_cookie("sid", secrets.token_hex(8))
@@ -224,6 +226,8 @@ class FakeSkylight:
         return f"{REDIRECT_URI}?{urlencode(params)}"
 
     async def token(self, request):
+        if self.token_status:
+            return web.Response(status=self.token_status, text="Service Unavailable")
         form = dict(await request.post())
         self.token_requests.append(form)
         if form["grant_type"] == "authorization_code":
@@ -496,11 +500,17 @@ async def test_a_re_rendered_sign_in_form_is_a_wrong_password(skylight, base_url
     ("knobs", "error", "message"),
     [
         ({"form_status": 503}, ApiError, "returned HTTP 503"),
-        ({"form_redirect": "/maintenance"}, AuthenticationError, "redirected to /maintenance"),
+        (
+            {"form_redirect": "/maintenance?next=1"},
+            AuthenticationError,
+            r"redirected to /maintenance$",
+        ),
+        ({"form_redirect": ""}, AuthenticationError, "no Location header"),
         ({"after_password": "/auth/new_thing"}, AuthenticationError, "unexpected step"),
         ({"after_password": "https://elsewhere.example/"}, AuthenticationError, "off Skylight"),
         ({"wants_code": True, "start_loops": True}, AuthenticationError, "too many redirects"),
-        ({"authorize_status": 500}, AuthenticationError, "answered HTTP 500"),
+        ({"authorize_status": 500}, ApiError, "returned HTTP 500"),
+        ({"authorize_status": 200}, AuthenticationError, "answered HTTP 200"),
         ({"authorize_error": "access_denied"}, AuthenticationError, "denied: access_denied"),
         ({"authorize_state": "forged"}, AuthenticationError, "state mismatch"),
         ({"authorize_detours": 10}, AuthenticationError, "did not return an authorization"),
@@ -593,3 +603,60 @@ async def test_the_device_is_named(skylight, base_url, session):
     exchange = skylight.token_requests[-1]
     assert exchange["skylight_api_client_device_name"] == "Kitchen"
     assert exchange["skylight_api_client_device_hardware"] == "Kitchen"
+
+
+@pytest.mark.parametrize(("status", "error"), [(503, ApiError), (429, RateLimitError)])
+async def test_a_token_endpoint_outage_does_not_trigger_reauth(
+    skylight, base_url, session, status, error
+):
+    """A 5xx or 429 on /oauth/token surfaces as an API error rather than falling back to login."""
+    skylight.wants_code = True
+    skylight.token_status = status
+    token = Token(
+        access_token="stored",
+        refresh_token="refresh-0",
+        expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+    )
+    auth = make_auth(base_url, session, token=token)
+
+    with pytest.raises(error) as err:
+        await auth.access_token()
+    assert not isinstance(err.value, AuthenticationError)
+    assert skylight.emails_sent == 0
+
+    skylight.token_status = None
+    assert await auth.access_token() == "access-1"
+
+
+async def test_a_failed_authorize_after_code_still_closes_the_challenge(
+    skylight, base_url, session
+):
+    """Once the code is accepted, an authorize failure still closes the session."""
+    skylight.wants_code = True
+    challenge = await make_auth(base_url, session).start_login()
+    assert isinstance(challenge, LoginChallenge)
+    skylight.authorize_status = 500
+
+    with pytest.raises(ApiError):
+        await challenge.submit(CODE)
+    assert challenge._session.closed
+
+
+async def test_a_closed_challenge_cannot_be_reused(skylight, base_url, session):
+    """Calling submit or resend on a closed challenge raises ChallengeExpiredError."""
+    skylight.wants_code = True
+    challenge = await make_auth(base_url, session).start_login()
+    assert isinstance(challenge, LoginChallenge)
+    await challenge.close()
+
+    with pytest.raises(ChallengeExpiredError):
+        await challenge.submit(CODE)
+    with pytest.raises(ChallengeExpiredError):
+        await challenge.resend()
+
+
+async def test_context_manager_preserves_skylight_auth_type(skylight, base_url, session):
+    """Using SkylightAuth as an async context manager keeps its subclass methods."""
+    async with make_auth(base_url, session) as auth:
+        result = await auth.start_login()
+    assert isinstance(result, Token)
