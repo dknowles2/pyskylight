@@ -266,12 +266,12 @@ date, and stop you from committing credentials:
 uv run pre-commit install
 ```
 
-To test with a different Python version, run `uv run --python 3.10 pytest`. To build the
+To test with a different Python version, run `uv run --python 3.13 pytest`. To build the
 package, run `uv build`.
 
 CI does these checks:
 
-- Runs the tests on Python 3.10 to 3.13. Branch coverage must be at least 97%.
+- Runs the tests on Python 3.12 and 3.13. Branch coverage must be at least 97%.
 - Runs the linters and the pre-commit hooks.
 - Builds the package and runs `twine check`.
 - Runs the tests with the oldest supported version of aiohttp (`aiohttp==3.9.0`).

@@ -10,7 +10,7 @@ name = "pyskylight"
 dynamic = ["version"]
 description = "Async Python client for the (unofficial) Skylight API"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
 authors = [{ name = "David Knowles", email = "dknowles2@gmail.com" }]
 keywords = ["skylight", "calendar", "chores", "home-assistant", "async"]
@@ -20,8 +20,6 @@ classifiers = [
     "Intended Audience :: Developers",
     "License :: OSI Approved :: Apache Software License",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Typing :: Typed",
@@ -51,7 +49,7 @@ source = "vcs"
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "W", "D"]
@@ -65,7 +63,7 @@ convention = "google"
 "tests/*" = ["D"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.12"
 strict = true
 warn_unused_ignores = false
 

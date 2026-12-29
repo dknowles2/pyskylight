@@ -11,7 +11,7 @@ import base64
 import hashlib
 import secrets
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from urllib.parse import urlencode
 
 import aiohttp
@@ -393,7 +393,7 @@ async def test_a_stored_token_needs_no_sign_in(skylight, base_url, session):
     token = Token(
         access_token="stored",
         refresh_token="refresh-0",
-        expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
     )
     auth = make_auth(base_url, session, token=token, stored=stored)
 
@@ -409,7 +409,7 @@ async def test_an_expired_token_is_refreshed_and_stored(skylight, base_url, sess
     token = Token(
         access_token="stored",
         refresh_token="refresh-0",
-        expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+        expires_at=datetime.now(UTC) - timedelta(minutes=1),
     )
     auth = make_auth(base_url, session, token=token, stored=stored)
 
@@ -428,7 +428,7 @@ async def test_a_refused_refresh_token_asks_for_reauth(skylight, base_url, sessi
     token = Token(
         access_token="stored",
         refresh_token="revoked",
-        expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+        expires_at=datetime.now(UTC) - timedelta(minutes=1),
     )
     auth = make_auth(base_url, session, token=token)
 
@@ -586,7 +586,7 @@ async def test_each_new_token_is_reported_once(skylight, base_url, session, meth
     token = Token(
         access_token="stored",
         refresh_token="refresh-0",
-        expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+        expires_at=datetime.now(UTC) - timedelta(minutes=1),
     )
     auth = make_auth(base_url, session, token=token, stored=stored)
 
@@ -615,7 +615,7 @@ async def test_a_token_endpoint_outage_does_not_trigger_reauth(
     token = Token(
         access_token="stored",
         refresh_token="refresh-0",
-        expires_at=datetime.now(timezone.utc) - timedelta(minutes=1),
+        expires_at=datetime.now(UTC) - timedelta(minutes=1),
     )
     auth = make_auth(base_url, session, token=token)
 

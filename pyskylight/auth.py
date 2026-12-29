@@ -45,7 +45,7 @@ import re
 import secrets
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Any, TypeVar
 from urllib.parse import parse_qs, urljoin, urlsplit
@@ -445,7 +445,7 @@ class PasswordAuth(Auth):
 
         expires_at = None
         if isinstance(expires_in := body.get("expires_in"), (int, float)):
-            expires_at = datetime.now(timezone.utc) + timedelta(seconds=float(expires_in))
+            expires_at = datetime.now(UTC) + timedelta(seconds=float(expires_in))
 
         return Token(
             access_token=access_token,

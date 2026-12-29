@@ -1,7 +1,7 @@
 """Tests for the requests that the Skylight client sends, and for its responses."""
 
 import logging
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import aiohttp
 import pytest
@@ -411,9 +411,7 @@ async def test_supplied_session_is_not_closed(api):
 
 async def test_datetime_and_sequence_query_params(client, api):
     api.queue({"data": []})
-    await client.get_rewards(
-        FRAME, redeemed_at_min=datetime(2026, 8, 7, 12, 0, tzinfo=timezone.utc)
-    )
+    await client.get_rewards(FRAME, redeemed_at_min=datetime(2026, 8, 7, 12, 0, tzinfo=UTC))
     assert api.last.query == {"redeemed_at_min": "2026-08-07T12:00:00+00:00"}
 
 
