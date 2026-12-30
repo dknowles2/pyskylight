@@ -10,7 +10,19 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-from pyskylight.auth import Auth, PasswordAuth, TokenAuth, _csrf_token, _pkce_pair
+from pyskylight.auth import (
+    Auth,
+    PasswordAuth,
+    TokenAuth,
+    _csrf_token,
+    _has_control_chars,
+    _pkce_pair,
+    authorize_url,
+    exchange_authorization_code,
+    exchange_refresh_token,
+    extract_code,
+    pkce_pair,
+)
 from pyskylight.const import REDIRECT_URI
 from pyskylight.exceptions import AuthenticationError
 from pyskylight.models import Token
@@ -255,6 +267,19 @@ async def broken_server_url(request):
             raise web.HTTPFound(f"{REDIRECT_URI}?code=abc&state=not-the-state-we-sent")
         if mode == "no_csrf":
             return web.Response(text="<html><head></head></html>", content_type="text/html")
+        if mode == "off_origin":
+            raise web.HTTPFound("https://evil.example/auth/session/new")
+        if mode == "ctrl_location":
+            return web.Response(status=302, headers={"Location": "/auth/session/new\t?x=1"})
+        if mode == "ctrl_redirect_uri":
+            return web.Response(
+                status=302,
+                headers={"Location": f"{REDIRECT_URI}\t?code=abc&state={req.query.get('state')}"},
+            )
+        if mode == "prefix_spoof":
+            raise web.HTTPFound(f"{REDIRECT_URI}.evil.com?code=abc&state={req.query.get('state')}")
+        if mode == "bad_url":
+            return web.Response(status=302, headers={"Location": "https://[::1"})
         raise AssertionError(mode)
 
     app.router.add_get("/oauth/authorize", authorize)
@@ -275,6 +300,11 @@ async def broken_server_url(request):
         ("no_code", "no authorization code"),
         ("bad_state", "state mismatch"),
         ("no_csrf", "CSRF token"),
+        ("off_origin", "off Skylight"),
+        ("ctrl_location", "control characters"),
+        ("ctrl_redirect_uri", "control characters"),
+        ("prefix_spoof", "off Skylight"),
+        ("bad_url", "unparseable URL"),
     ],
     indirect=["broken_server_url"],
 )
@@ -350,5 +380,145 @@ async def test_token_without_expires_in_has_no_expiry():
             assert await auth.access_token() == "no-expiry"
             assert auth.token.expires_at is None
             assert auth.token.token_type == "Bearer"
+    finally:
+        await server.close()
+
+
+def test_authorize_url_and_extract_code():
+    verifier, challenge = pkce_pair()
+    assert _challenge_for(verifier) == challenge
+    url = authorize_url(challenge, state="xyz", base_url="https://example.test/")
+    assert url.startswith("https://example.test/oauth/authorize?")
+    assert f"code_challenge={challenge}" in url
+    assert "state=xyz" in url
+    assert "prompt=login" in url
+
+    no_state = authorize_url(challenge)
+    assert "state=" not in no_state
+
+    assert extract_code("") is None
+    assert extract_code("   ") is None
+    assert extract_code("abc123") == "abc123"
+    assert extract_code("code=abc123") == "abc123"
+    assert extract_code("CODE=abc123") == "abc123"
+    assert extract_code("code=") is None
+    assert extract_code("code=abc123&state=xyz") == "abc123"
+    assert extract_code("?code=abc123&state=xyz") == "abc123"
+    assert extract_code("state=xyz&code=abc123") == "abc123"
+    assert extract_code("code=abc%2B123") == "abc+123"
+    assert extract_code("ourskylight.com/welcome?code=abc123&state=xyz") == "abc123"
+    assert extract_code(f"{REDIRECT_URI}?code=%20%20") is None
+    assert extract_code(f"{REDIRECT_URI}?code=xyz&state=1") == "xyz"
+    assert extract_code("/welcome?code=xyz") == "xyz"
+    assert extract_code(f"{REDIRECT_URI}?state=1") is None
+    assert extract_code("https://[::1") is None
+
+    for ch in ("\x00", "\x01", "\x0b", "\x0c", "\t", "\r", "\n", "\x7f"):
+        assert _has_control_chars(f"/ok{ch}x") is True
+    assert _has_control_chars("/auth/session/new?x=1") is False
+
+
+async def test_follow_preserves_post_body_on_307():
+    app = web.Application()
+    state: dict[str, str] = {}
+    posted: list[dict[str, str]] = []
+
+    async def authorize(req: web.Request) -> web.StreamResponse:
+        state["state"] = req.query.get("state", "")
+        state["challenge"] = req.query.get("code_challenge", "")
+        raise web.HTTPFound("/auth/session/new")
+
+    async def login_form(req: web.Request) -> web.Response:
+        return web.Response(text=LOGIN_PAGE, content_type="text/html")
+
+    async def submit_307(req: web.Request) -> web.StreamResponse:
+        raise web.HTTPTemporaryRedirect("/auth/session/final")
+
+    async def submit_final(req: web.Request) -> web.StreamResponse:
+        form = dict(await req.post())
+        posted.append(form)
+        if form.get("email") != EMAIL or form.get("password") != PASSWORD:
+            return web.Response(status=400, text="missing body")
+        params = urlencode({"code": AUTH_CODE, "state": state["state"]})
+        raise web.HTTPFound(f"{REDIRECT_URI}?{params}")
+
+    async def token(req: web.Request) -> web.Response:
+        return web.json_response({"access_token": "tok-307", "expires_in": True})
+
+    app.router.add_get("/oauth/authorize", authorize)
+    app.router.add_get("/auth/session/new", login_form)
+    app.router.add_post("/auth/session", submit_307)
+    app.router.add_post("/auth/session/final", submit_final)
+    app.router.add_post("/oauth/token", token)
+    server = TestServer(app, host="localhost")
+    await server.start_server()
+    try:
+        url = str(server.make_url("")).rstrip("/")
+        async with PasswordAuth(EMAIL, PASSWORD, base_url=url, cookie_jar=_jar()) as auth:
+            assert await auth.access_token() == "tok-307"
+            assert auth.token is not None
+            assert auth.token.expires_at is None  # boolean expires_in ignored
+            assert len(posted) == 1
+            assert posted[0]["email"] == EMAIL
+    finally:
+        await server.close()
+
+
+async def test_exchange_helpers_and_null_refresh_preservation():
+    seen: list[dict[str, str]] = []
+    app = web.Application()
+
+    async def token(req: web.Request) -> web.Response:
+        form = dict(await req.post())
+        seen.append(form)
+        if form["grant_type"] == "authorization_code":
+            return web.json_response(
+                {
+                    "access_token": "tok-1",
+                    "refresh_token": "ref-1",
+                    "expires_in": 3600,
+                    "token_type": "Bearer",
+                }
+            )
+        # Simulate server returning null refresh_token on refresh: must keep old one.
+        return web.json_response(
+            {
+                "access_token": "tok-2",
+                "refresh_token": None,
+                "expires_in": 3600,
+            }
+        )
+
+    app.router.add_post("/oauth/token", token)
+    server = TestServer(app, host="localhost")
+    await server.start_server()
+    try:
+        base = str(server.make_url("")).rstrip("/")
+        async with aiohttp.ClientSession() as session:
+            tok1 = await exchange_authorization_code(
+                session,
+                "the-code",
+                "the-verifier",
+                device_fingerprint="fp-1",
+                device_name="HA",
+                base_url=base,
+            )
+            assert tok1.access_token == "tok-1"
+            assert tok1.refresh_token == "ref-1"
+            assert seen[-1]["skylight_api_client_device_fingerprint"] == "fp-1"
+            assert seen[-1]["skylight_api_client_device_name"] == "HA"
+            assert seen[-1]["source"] == "js-mobile"
+
+            tok2 = await exchange_refresh_token(
+                session,
+                "ref-1",
+                device_fingerprint="fp-1",
+                device_name="HA",
+                base_url=base,
+            )
+            assert tok2.access_token == "tok-2"
+            assert tok2.refresh_token == "ref-1"
+            assert seen[-1]["skylight_api_client_device_fingerprint"] == "fp-1"
+            assert seen[-1]["source"] == "web"
     finally:
         await server.close()

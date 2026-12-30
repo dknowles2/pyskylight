@@ -660,3 +660,55 @@ async def test_context_manager_preserves_skylight_auth_type(skylight, base_url, 
     async with make_auth(base_url, session) as auth:
         result = await auth.start_login()
     assert isinstance(result, Token)
+
+
+async def test_refresh_sends_device_fingerprint_and_metadata(skylight, base_url, session):
+    """SkylightAuth refresh requests carry the device fingerprint and web metadata."""
+    token = Token(
+        access_token="stored",
+        refresh_token="refresh-0",
+        expires_at=datetime.now(UTC) - timedelta(minutes=1),
+    )
+    auth = make_auth(base_url, session, token=token, device_name="Kitchen")
+
+    assert await auth.access_token() == "access-1"
+    refresh_req = skylight.token_requests[-1]
+    assert refresh_req["grant_type"] == "refresh_token"
+    assert refresh_req["scope"] == "everything"
+    assert refresh_req["skylight_api_client_device_fingerprint"] == FINGERPRINT
+    assert refresh_req["skylight_api_client_device_name"] == "Kitchen"
+    assert refresh_req["skylight_api_client_device_os_version"] == "10"
+    assert refresh_req["source"] == "web"
+
+
+async def test_concurrent_refresh_if_stale_refreshes_once(skylight, base_url, session):
+    """Concurrent 401 retries sharing the same stale token only refresh once."""
+    stored: list[Token] = []
+    token = Token(
+        access_token="stale-access",
+        refresh_token="refresh-0",
+        expires_at=datetime.now(UTC) + timedelta(hours=1),
+    )
+    auth = make_auth(base_url, session, token=token, stored=stored)
+
+    results = await asyncio.gather(*(auth.refresh_if_stale("stale-access") for _ in range(4)))
+    assert results == ["access-1", "access-1", "access-1", "access-1"]
+    assert skylight.issued == 1
+    assert len(stored) == 1
+
+
+@pytest.mark.parametrize(
+    ("location", "message"),
+    [
+        ("/auth/session/new\t?x=1", "control characters"),
+        ("https://[::1", "unparseable URL"),
+        ("////evil.example/foo", "off Skylight"),
+    ],
+)
+async def test_skylight_auth_rejects_bad_redirect_locations(
+    skylight, base_url, session, location, message
+):
+    """SkylightAuth._path rejects control characters, bad URLs, and scheme-relative paths."""
+    skylight.form_redirect = location
+    with pytest.raises(AuthenticationError, match=message):
+        await make_auth(base_url, session).start_login()

@@ -21,7 +21,18 @@ from __future__ import annotations
 
 from importlib.metadata import version
 
-from .auth import Auth, LoginChallenge, PasswordAuth, SkylightAuth, TokenAuth
+from .auth import (
+    Auth,
+    LoginChallenge,
+    PasswordAuth,
+    SkylightAuth,
+    TokenAuth,
+    authorize_url,
+    exchange_authorization_code,
+    exchange_refresh_token,
+    extract_code,
+    pkce_pair,
+)
 from .client import Skylight
 from .exceptions import (
     ApiError,
@@ -103,4 +114,9 @@ __all__ = [
     "User",
     "VerificationRequiredError",
     "__version__",
+    "authorize_url",
+    "exchange_authorization_code",
+    "exchange_refresh_token",
+    "extract_code",
+    "pkce_pair",
 ]

@@ -41,6 +41,7 @@ import asyncio
 import base64
 import hashlib
 import html
+import math
 import re
 import secrets
 from abc import ABC, abstractmethod
@@ -48,7 +49,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from types import TracebackType
 from typing import Any, TypeVar
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
 import aiohttp
 
@@ -73,7 +74,18 @@ from .exceptions import (
 )
 from .models import Token
 
-__all__ = ["Auth", "TokenAuth", "PasswordAuth", "SkylightAuth", "LoginChallenge"]
+__all__ = [
+    "Auth",
+    "TokenAuth",
+    "PasswordAuth",
+    "SkylightAuth",
+    "LoginChallenge",
+    "pkce_pair",
+    "authorize_url",
+    "extract_code",
+    "exchange_authorization_code",
+    "exchange_refresh_token",
+]
 
 _CSRF_RE = re.compile(
     r"""<meta[^>]+name=["']csrf-token["'][^>]+content=["']([^"']+)["']""",
@@ -100,12 +112,240 @@ _CODE_RE = re.compile(r"[0-9]{6}")
 _PasswordAuthT = TypeVar("_PasswordAuthT", bound="PasswordAuth")
 
 
-def _pkce_pair() -> tuple[str, str]:
+def pkce_pair() -> tuple[str, str]:
     """Return a ``(code_verifier, code_challenge)`` pair for PKCE with SHA-256."""
     verifier = base64.urlsafe_b64encode(secrets.token_bytes(64)).rstrip(b"=").decode()
     digest = hashlib.sha256(verifier.encode()).digest()
     challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
     return verifier, challenge
+
+
+_pkce_pair = pkce_pair
+
+
+def authorize_url(
+    code_challenge: str,
+    *,
+    state: str | None = None,
+    base_url: str = BASE_URL,
+) -> str:
+    """Build the OAuth authorize URL for a browser-based PKCE sign-in.
+
+    Args:
+        code_challenge: S256 PKCE challenge from :func:`pkce_pair`.
+        state: Optional OAuth state value to verify on redirect.
+        base_url: API host URL.
+    """
+    params = {
+        "client_id": CLIENT_ID,
+        "response_type": "code",
+        "scope": SCOPE,
+        "redirect_uri": REDIRECT_URI,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+        "prompt": "login",
+    }
+    if state is not None:
+        params["state"] = state
+    return f"{base_url.rstrip('/')}/oauth/authorize?{urlencode(params)}"
+
+
+_REDIRECT_PARTS = urlsplit(REDIRECT_URI)
+
+
+def _has_control_chars(value: str) -> bool:
+    """Return True if ``value`` contains any ASCII C0 control character or DEL."""
+    return any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value)
+
+
+def _is_redirect_uri(target: str) -> bool:
+    """Return True if ``target`` matches the registered OAuth redirect URI exactly."""
+    try:
+        parts = urlsplit(target)
+    except ValueError:
+        return False
+    return (parts.scheme.lower(), parts.netloc.lower(), parts.path) == (
+        _REDIRECT_PARTS.scheme.lower(),
+        _REDIRECT_PARTS.netloc.lower(),
+        _REDIRECT_PARTS.path,
+    )
+
+
+def _same_origin(target: str, base_url: str) -> bool:
+    """Return True if ``target`` has the same scheme and netloc as ``base_url``."""
+    target_parts = urlsplit(target)
+    origin_parts = urlsplit(base_url)
+    return (target_parts.scheme.lower(), target_parts.netloc.lower()) == (
+        origin_parts.scheme.lower(),
+        origin_parts.netloc.lower(),
+    )
+
+
+def extract_code(raw: str) -> str | None:
+    """Extract an OAuth authorization code from a raw code or callback URL.
+
+    Accepts a bare code, a query string such as ``code=...&state=...``, a
+    scheme-less callback URL, or the full callback URL that Skylight redirected
+    the browser to. Returns ``None`` when no non-empty code is found.
+    """
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith("?"):
+        query_str = text[1:]
+    elif "://" in text or text.startswith("/") or "?" in text:
+        url = text if ("://" in text or text.startswith("/")) else f"https://{text}"
+        try:
+            query_str = urlsplit(url).query
+        except ValueError:
+            return None
+    elif "=" in text:
+        query_str = text
+    else:
+        return text
+
+    for key, values in parse_qs(query_str).items():
+        if key.lower() == "code":
+            code = values[0].strip()
+            return code or None
+    return None
+
+
+def _device_fields(
+    device_fingerprint: str,
+    device_name: str,
+    *,
+    os_version: str,
+    source: str,
+) -> dict[str, str]:
+    """Build Skylight's client device metadata fields for ``/oauth/token``."""
+    return {
+        "skylight_api_client_device_fingerprint": device_fingerprint,
+        "skylight_api_client_device_platform": "web",
+        "skylight_api_client_device_name": device_name,
+        "skylight_api_client_device_os_version": os_version,
+        "skylight_api_client_device_app_version": "unknown",
+        "skylight_api_client_device_hardware": device_name,
+        "source": source,
+    }
+
+
+async def _token_request(
+    session: aiohttp.ClientSession,
+    data: dict[str, str],
+    *,
+    base_url: str = BASE_URL,
+    timeout: aiohttp.ClientTimeout,
+    headers: dict[str, str] | None = None,
+    fallback_refresh_token: str | None = None,
+) -> Token:
+    """POST to ``/oauth/token`` and parse the resulting :class:`Token`."""
+    req_headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    if headers:
+        req_headers.update(headers)
+    async with session.post(
+        f"{base_url.rstrip('/')}/oauth/token",
+        data=data,
+        headers=req_headers,
+        allow_redirects=False,
+        timeout=timeout,
+    ) as resp:
+        body: Any = None
+        try:
+            body = await resp.json(content_type=None)
+        except ValueError:
+            body = None
+        if resp.status != 200 or not isinstance(body, dict):
+            detail = ""
+            if isinstance(body, dict):
+                detail = str(body.get("error_description") or body.get("error") or "")
+            message = f"token endpoint returned HTTP {resp.status}" + (
+                f": {detail}" if detail else ""
+            )
+            if resp.status == 429:
+                raise RateLimitError(resp.status, message)
+            if resp.status >= 500:
+                raise ApiError(resp.status, message)
+            raise AuthenticationError(message)
+
+    access_token = body.get("access_token")
+    if not isinstance(access_token, str) or not access_token:
+        raise AuthenticationError("token endpoint returned no access_token")
+
+    refresh_token = body.get("refresh_token")
+    if not isinstance(refresh_token, str) or not refresh_token:
+        refresh_token = fallback_refresh_token
+
+    expires_at = None
+    expires_in = body.get("expires_in")
+    if (
+        isinstance(expires_in, (int, float))
+        and not isinstance(expires_in, bool)
+        and math.isfinite(expires_in)
+    ):
+        expires_at = datetime.now(UTC) + timedelta(seconds=float(expires_in))
+
+    token_type = body.get("token_type")
+    return Token(
+        access_token=access_token,
+        refresh_token=refresh_token,
+        expires_at=expires_at,
+        token_type=token_type if isinstance(token_type, str) and token_type else "Bearer",
+    )
+
+
+async def exchange_authorization_code(
+    session: aiohttp.ClientSession,
+    code: str,
+    code_verifier: str,
+    *,
+    device_fingerprint: str = "",
+    device_name: str = "pyskylight",
+    base_url: str = BASE_URL,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> Token:
+    """Exchange an OAuth authorization code and PKCE verifier for a :class:`Token`."""
+    payload = {
+        "grant_type": "authorization_code",
+        "client_id": CLIENT_ID,
+        "scope": SCOPE,
+        "code": code,
+        "redirect_uri": REDIRECT_URI,
+        "code_verifier": code_verifier,
+        **_device_fields(device_fingerprint, device_name, os_version="unknown", source="js-mobile"),
+    }
+    return await _token_request(
+        session,
+        payload,
+        base_url=base_url,
+        timeout=aiohttp.ClientTimeout(total=timeout),
+    )
+
+
+async def exchange_refresh_token(
+    session: aiohttp.ClientSession,
+    refresh_token: str,
+    *,
+    device_fingerprint: str = "",
+    device_name: str = "pyskylight",
+    base_url: str = BASE_URL,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> Token:
+    """Exchange a refresh token for a fresh :class:`Token`."""
+    payload = {
+        "grant_type": "refresh_token",
+        "client_id": CLIENT_ID,
+        "scope": SCOPE,
+        "refresh_token": refresh_token,
+        **_device_fields(device_fingerprint, device_name, os_version="10", source="web"),
+    }
+    return await _token_request(
+        session,
+        payload,
+        base_url=base_url,
+        timeout=aiohttp.ClientTimeout(total=timeout),
+        fallback_refresh_token=refresh_token,
+    )
 
 
 def _csrf_token(page: str) -> str:
@@ -147,6 +387,14 @@ class Auth(ABC):
         implementation returns the current token.
         """
         return await self.access_token()
+
+    async def refresh_if_stale(self, stale_token: str) -> str:
+        """Get a new access token unless another caller already replaced ``stale_token``.
+
+        Subclasses with token rotation override this so concurrent 401 responses
+        trigger only one refresh. The default delegates to :meth:`refresh`.
+        """
+        return await self.refresh()
 
     async def close(self) -> None:
         """Close all resources that this object created."""
@@ -250,6 +498,13 @@ class PasswordAuth(Auth):
         async with self._lock:
             return self._accept(await self._refresh_or_login(self._token)).access_token
 
+    async def refresh_if_stale(self, stale_token: str) -> str:
+        """Refresh the token only if another caller has not already replaced ``stale_token``."""
+        async with self._lock:
+            if self._token is not None and self._token.access_token != stale_token:
+                return self._token.access_token
+            return self._accept(await self._refresh_or_login(self._token)).access_token
+
     def _accept(self, token: Token) -> Token:
         """Adopt a newly issued token. Call with the lock held."""
         self._token = token
@@ -297,15 +552,19 @@ class PasswordAuth(Auth):
                 pass
         return await self._login()
 
+    def _refresh_payload(self, refresh_token: str) -> dict[str, str]:
+        return {
+            "grant_type": "refresh_token",
+            "client_id": CLIENT_ID,
+            "refresh_token": refresh_token,
+        }
+
     async def _refresh(self, refresh_token: str) -> Token:
         session = await self._get_session()
         return await self._exchange(
             session,
-            {
-                "grant_type": "refresh_token",
-                "client_id": CLIENT_ID,
-                "refresh_token": refresh_token,
-            },
+            self._refresh_payload(refresh_token),
+            fallback_refresh_token=refresh_token,
         )
 
     async def _login(self) -> Token:
@@ -392,12 +651,18 @@ class PasswordAuth(Auth):
                 if resp.status not in _REDIRECT_STATUSES:
                     return await resp.text(), str(resp.url), None
                 location = resp.headers.get("Location", "")
-                if not location:
+                if not location.strip():
                     raise AuthenticationError(f"HTTP {resp.status} redirect without a Location")
-                target = urljoin(str(resp.url), location)
+                if _has_control_chars(location):
+                    raise AuthenticationError("login redirect carried control characters")
+                try:
+                    target = urljoin(str(resp.url), location)
+                    target_parts = urlsplit(target)
+                except ValueError as err:
+                    raise AuthenticationError("login redirect carried an unparseable URL") from err
 
-            if target.startswith(REDIRECT_URI):
-                query = parse_qs(urlsplit(target).query)
+            if _is_redirect_uri(target):
+                query = parse_qs(target_parts.query)
                 if error := query.get("error"):
                     raise AuthenticationError(f"authorization denied: {error[0]}")
                 code = query.get("code", [None])[0]
@@ -408,50 +673,29 @@ class PasswordAuth(Auth):
                     raise AuthenticationError("OAuth state mismatch; aborting login")
                 return None, target, code
 
-            url, params, data = target, None, None
+            if not _same_origin(target, self._base_url):
+                raise AuthenticationError("login redirected off Skylight; refusing to follow")
+
+            url, params = target, None
             if resp.status in (301, 302, 303):
-                method = "GET"
+                method, data = "GET", None
 
         raise AuthenticationError("too many redirects during login")
 
-    async def _exchange(self, session: aiohttp.ClientSession, data: dict[str, str]) -> Token:
-        async with session.post(
-            f"{self._base_url}/oauth/token",
-            data=data,
-            headers=self._headers(),
+    async def _exchange(
+        self,
+        session: aiohttp.ClientSession,
+        data: dict[str, str],
+        *,
+        fallback_refresh_token: str | None = None,
+    ) -> Token:
+        return await _token_request(
+            session,
+            data,
+            base_url=self._base_url,
             timeout=self._timeout,
-        ) as resp:
-            body: Any = None
-            try:
-                body = await resp.json(content_type=None)
-            except ValueError:
-                body = None
-            if resp.status != 200 or not isinstance(body, dict):
-                detail = ""
-                if isinstance(body, dict):
-                    detail = str(body.get("error_description") or body.get("error") or "")
-                message = f"token endpoint returned HTTP {resp.status}" + (
-                    f": {detail}" if detail else ""
-                )
-                if resp.status == 429:
-                    raise RateLimitError(resp.status, message)
-                if resp.status >= 500:
-                    raise ApiError(resp.status, message)
-                raise AuthenticationError(message)
-
-        access_token = body.get("access_token")
-        if not access_token:
-            raise AuthenticationError("token endpoint returned no access_token")
-
-        expires_at = None
-        if isinstance(expires_in := body.get("expires_in"), (int, float)):
-            expires_at = datetime.now(UTC) + timedelta(seconds=float(expires_in))
-
-        return Token(
-            access_token=access_token,
-            refresh_token=body.get("refresh_token"),
-            expires_at=expires_at,
-            token_type=body.get("token_type") or "Bearer",
+            headers=self._headers(),
+            fallback_refresh_token=fallback_refresh_token,
         )
 
 
@@ -508,6 +752,20 @@ class SkylightAuth(PasswordAuth):
         if self._on_token is not None:
             self._on_token(token)
         return token
+
+    def _refresh_payload(self, refresh_token: str) -> dict[str, str]:
+        return {
+            "grant_type": "refresh_token",
+            "client_id": CLIENT_ID,
+            "scope": SCOPE,
+            "refresh_token": refresh_token,
+            **_device_fields(
+                self._device_fingerprint,
+                self._device_name,
+                os_version="10",
+                source="web",
+            ),
+        }
 
     async def _login(self) -> Token:
         """Sign in without anyone at the keyboard.
@@ -594,11 +852,16 @@ class SkylightAuth(PasswordAuth):
 
     def _path(self, location: str, base: str) -> str:
         """Return a same-origin redirect's path; refuse any other redirect."""
-        if not location:
+        if not location.strip():
             raise AuthenticationError("sign-in redirect carried no Location header")
-        target = urlsplit(urljoin(base, location))
-        origin = urlsplit(self._base_url)
-        if (target.scheme, target.netloc) != (origin.scheme, origin.netloc):
+        if _has_control_chars(location):
+            raise AuthenticationError("sign-in redirect carried control characters")
+        try:
+            resolved = urljoin(base, location)
+            target = urlsplit(resolved)
+        except ValueError as err:
+            raise AuthenticationError("sign-in redirect carried an unparseable URL") from err
+        if not _same_origin(resolved, self._base_url) or target.path.startswith("//"):
             raise AuthenticationError("sign-in redirected off Skylight; refusing to follow")
         return target.path + (f"?{target.query}" if target.query else "")
 
@@ -668,12 +931,21 @@ class SkylightAuth(PasswordAuth):
                 location = resp.headers.get("Location", "")
                 if resp.status >= 500:
                     raise ApiError(resp.status, f"/oauth/authorize returned HTTP {resp.status}")
-                if resp.status not in _REDIRECT_STATUSES or not location:
+                if resp.status not in _REDIRECT_STATUSES or not location.strip():
                     raise AuthenticationError(
                         f"/oauth/authorize answered HTTP {resp.status} without a code"
                     )
-                target = urljoin(str(resp.url), location)
-            if target.startswith(REDIRECT_URI):
+                if _has_control_chars(location):
+                    raise AuthenticationError(
+                        "/oauth/authorize redirect carried control characters"
+                    )
+                try:
+                    target = urljoin(str(resp.url), location)
+                except ValueError as err:
+                    raise AuthenticationError(
+                        "/oauth/authorize redirect carried an unparseable URL"
+                    ) from err
+            if _is_redirect_uri(target):
                 query = parse_qs(urlsplit(target).query)
                 if error := query.get("error"):
                     raise AuthenticationError(f"authorization denied: {error[0]}")
@@ -696,13 +968,12 @@ class SkylightAuth(PasswordAuth):
                 "code_verifier": verifier,
                 # Sent as the web app does; the fingerprint is what Skylight
                 # recognizes a device by.
-                "skylight_api_client_device_fingerprint": self._device_fingerprint,
-                "skylight_api_client_device_platform": "web",
-                "skylight_api_client_device_name": self._device_name,
-                "skylight_api_client_device_os_version": "unknown",
-                "skylight_api_client_device_app_version": "unknown",
-                "skylight_api_client_device_hardware": self._device_name,
-                "source": "js-mobile",
+                **_device_fields(
+                    self._device_fingerprint,
+                    self._device_name,
+                    os_version="unknown",
+                    source="js-mobile",
+                ),
             },
         )
 
