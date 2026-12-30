@@ -634,7 +634,8 @@ async def test_empty_and_non_json_bodies(client, api):
     assert await client.get_household_config(FRAME) is None
 
     api.queue_raw("<html>not json</html>", status=200, content_type="text/html")
-    assert await client.get_household_config(FRAME) is None
+    with pytest.raises(ApiError, match=r"unexpected non-JSON response \(HTML"):
+        await client.get_household_config(FRAME)
 
 
 @pytest.mark.parametrize(
@@ -1031,3 +1032,102 @@ async def test_query_params_and_237_endpoints(client, api):
     api.queue({"data": []})
     await client.get_recent_invited_emails(FRAME)
     assert api.last.path == f"/api/frames/{FRAME}/calendar_events/recent_invited_emails"
+
+
+async def test_path_guard_rejects_traversal_and_unsafe_paths(client):
+    for bad_path in (
+        "/api/frames/../users",
+        "/api/frames/123?extra=1",
+        "/api/frames/123#frag",
+        "/not-api/frames",
+        "/api/frames/123\n",
+        "/api/",
+    ):
+        with pytest.raises(ValueError, match="unsafe API path"):
+            await client.request("GET", bad_path)
+
+    with pytest.raises(ValueError, match="unsafe API path"):
+        await client.get_frame("../evil")
+
+
+async def test_path_guard_runs_before_auth():
+    class ExplodingAuth(Auth):
+        async def access_token(self) -> str:
+            raise AssertionError("auth should not be called for an unsafe path")
+
+    async with Skylight(ExplodingAuth(), base_url="http://localhost") as client:
+        with pytest.raises(ValueError, match="unsafe API path"):
+            await client.get_frame("../evil")
+
+
+async def test_etag_caching_replays_cached_body_on_304(client, api):
+    api.queue({"data": [{"id": "1", "type": "color"}]}, headers={"ETag": '"v1"'})
+    first = await client.get_colors()
+    assert first == {"data": [{"id": "1", "type": "color"}]}
+    assert "If-None-Match" not in api.last.headers
+
+    api.queue(None, status=304)
+    second = await client.get_colors()
+    assert second == {"data": [{"id": "1", "type": "color"}]}
+    assert api.last.headers["If-None-Match"] == '"v1"'
+    # Mutating the returned object must not corrupt the cached body
+    second["data"].append({"id": "mutated"})
+    api.queue(None, status=304)
+    assert await client.get_colors() == {"data": [{"id": "1", "type": "color"}]}
+
+    # Custom headers bypass cache (never replay stale body on caller's If-None-Match)
+    api.queue(None, status=304)
+    assert (
+        await client.request(
+            "GET",
+            "/api/colors",
+            headers={"If-None-Match": '"v2"'},
+            cacheable=True,
+        )
+        is None
+    )
+    assert api.last.headers["If-None-Match"] == '"v2"'
+
+    # Overwriting ETag updates cached body
+    api.queue({"data": [{"id": "2", "type": "color"}]}, headers={"ETag": '"v2"'})
+    assert await client.get_colors() == {"data": [{"id": "2", "type": "color"}]}
+
+    # 200 without ETag invalidates the stale entry
+    api.queue({"data": [{"id": "3", "type": "color"}]})
+    assert await client.get_colors() == {"data": [{"id": "3", "type": "color"}]}
+    api.queue(None, status=304)
+    assert await client.get_colors() is None
+
+    # Cache eviction at ETAG_CACHE_MAX_ENTRIES
+    from pyskylight.const import ETAG_CACHE_MAX_ENTRIES
+
+    for i in range(ETAG_CACHE_MAX_ENTRIES + 2):
+        api.queue(
+            {"data": {"type": "frame", "id": str(i), "attributes": {}}}, headers={"ETag": f'"{i}"'}
+        )
+        await client.get_frame(i)
+    assert len(client._etags) == ETAG_CACHE_MAX_ENTRIES
+
+    # Non-JSON 200 raises ApiError and never poisons the cache
+    api.queue_raw("{not-json", status=200, headers={"ETag": '"bad"'})
+    with pytest.raises(ApiError, match="malformed JSON"):
+        await client.get_colors()
+    api.queue_raw("plain text", status=200)
+    with pytest.raises(ApiError, match="non-JSON text"):
+        await client.get_colors()
+
+
+async def test_transport_errors_are_wrapped_in_skylight_error():
+    class FailingSession:
+        closed = False
+
+        def request(self, *args, **kwargs):
+            raise TimeoutError()
+
+    async with Skylight(
+        TokenAuth("t"),
+        session=FailingSession(),
+        base_url="http://localhost",  # type: ignore[arg-type]
+    ) as client:
+        with pytest.raises(SkylightError, match="GET /api/colors failed: TimeoutError"):
+            await client.get_colors()

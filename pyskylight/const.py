@@ -47,3 +47,6 @@ DEFAULT_TIMEOUT = 30
 
 #: Default time limit for S3 media uploads, in seconds.
 UPLOAD_TIMEOUT = 300
+
+#: Maximum number of ETag cache entries kept per client instance.
+ETAG_CACHE_MAX_ENTRIES = 64
