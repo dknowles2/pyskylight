@@ -9,7 +9,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import date, datetime
 from types import TracebackType
 from typing import Any
@@ -50,6 +50,7 @@ from .models import (
     MealCategory,
     MealSitting,
     Message,
+    MessagePage,
     Nudge,
     NudgeDelivery,
     Recipe,
@@ -1920,6 +1921,46 @@ class Skylight:
 
     # ------------------------------------------------------ photos & messages
 
+    async def get_messages_page(
+        self,
+        frame_id: str | int,
+        *,
+        page_token: str | None = None,
+        **params: Any,
+    ) -> MessagePage:
+        """Get one page of photos/videos on a frame, including ``next_page_token``.
+
+        Args:
+            frame_id: The frame to query.
+            page_token: Optional pagination token (for example ``"MESSAGES_START"``
+                or :attr:`~pyskylight.models.MessagePage.next_page_token` from a
+                previous page).
+            **params: Additional query parameters such as ``page``.
+        """
+        payload = await self.request(
+            "GET",
+            f"{API_PREFIX}/frames/{frame_id}/messages",
+            params=_params(page_token=page_token, **params),
+        )
+        doc = Document(payload)
+        meta = doc.meta
+        raw_next = meta.get("next_page_token")
+        next_token = raw_next.strip() if isinstance(raw_next, str) and raw_next.strip() else None
+        raw_current = meta.get("current_page")
+        current_page = (
+            raw_current
+            if isinstance(raw_current, int) and not isinstance(raw_current, bool)
+            else None
+        )
+        raw_num = meta.get("num_pages")
+        num_pages = raw_num if isinstance(raw_num, int) and not isinstance(raw_num, bool) else None
+        return MessagePage(
+            messages=[Message.from_resource(r) for r in doc.data_list],
+            next_page_token=next_token,
+            current_page=current_page,
+            num_pages=num_pages,
+        )
+
     async def get_messages(
         self,
         frame_id: str | int,
@@ -1935,13 +1976,43 @@ class Skylight:
                 or ``meta.next_page_token`` from a previous page).
             **params: Additional query parameters such as ``page``.
         """
-        return Message.from_document(
-            await self._get(
-                f"{API_PREFIX}/frames/{frame_id}/messages",
-                page_token=page_token,
-                **params,
-            )
-        )
+        page = await self.get_messages_page(frame_id, page_token=page_token, **params)
+        return page.messages
+
+    async def iter_messages(
+        self,
+        frame_id: str | int,
+        *,
+        page_token: str | None = None,
+        max_pages: int | None = None,
+    ) -> AsyncIterator[Message]:
+        """Iterate through photos/videos on a frame across pages using ``next_page_token``.
+
+        Args:
+            frame_id: The frame to query.
+            page_token: Optional starting pagination token.
+            max_pages: Optional maximum number of pages to fetch (must be >= 1).
+        """
+        if max_pages is not None and (
+            not isinstance(max_pages, int) or isinstance(max_pages, bool) or max_pages < 1
+        ):
+            raise ValueError(f"max_pages must be a positive integer, got {max_pages!r}")
+        token = page_token
+        seen_tokens: set[str] = set()
+        pages_fetched = 0
+        while True:
+            page = await self.get_messages_page(frame_id, page_token=token)
+            pages_fetched += 1
+            for message in page.messages:
+                yield message
+            if max_pages is not None and pages_fetched >= max_pages:
+                return
+            next_token = page.next_page_token
+            if next_token is None or next_token == token or next_token in seen_tokens:
+                return
+            if token is not None:
+                seen_tokens.add(token)
+            token = next_token
 
     async def get_message_ids(self, frame_id: str | int) -> _JSON:
         """List all photo/message ids on a frame (observed in 2.37.0; unverified)."""

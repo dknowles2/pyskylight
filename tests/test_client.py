@@ -1131,3 +1131,65 @@ async def test_transport_errors_are_wrapped_in_skylight_error():
     ) as client:
         with pytest.raises(SkylightError, match="GET /api/colors failed: TimeoutError"):
             await client.get_colors()
+
+
+async def test_get_messages_page_and_iter_messages(client, api):
+    api.queue(
+        {
+            "data": [{"type": "message", "id": "1", "attributes": {"asset_type": "photo"}}],
+            "meta": {"next_page_token": "tok-2", "current_page": 1, "num_pages": 2},
+        }
+    )
+    page = await client.get_messages_page(FRAME, page_token="MESSAGES_START")
+    assert [m.id for m in page.messages] == ["1"]
+    assert page.next_page_token == "tok-2"
+    assert page.current_page == 1
+    assert page.num_pages == 2
+    assert api.last.query == {"page_token": "MESSAGES_START"}
+
+    # iter_messages walks pages and stops when next_page_token is None
+    api.queue(
+        {
+            "data": [{"type": "message", "id": "1", "attributes": {}}],
+            "meta": {"next_page_token": "tok-2"},
+        }
+    )
+    api.queue(
+        {
+            "data": [{"type": "message", "id": "2", "attributes": {}}],
+            "meta": {"next_page_token": None},
+        }
+    )
+    ids = [m.id async for m in client.iter_messages(FRAME, page_token="MESSAGES_START")]
+    assert ids == ["1", "2"]
+    assert api.requests[-1].query == {"page_token": "tok-2"}
+
+    # max_pages caps pagination
+    api.queue(
+        {
+            "data": [{"type": "message", "id": "10", "attributes": {}}],
+            "meta": {"next_page_token": "tok-next"},
+        }
+    )
+    capped = [m.id async for m in client.iter_messages(FRAME, max_pages=1)]
+    assert capped == ["10"]
+
+    # Cycle guard stops if server repeats a token
+    api.queue(
+        {
+            "data": [{"type": "message", "id": "20", "attributes": {}}],
+            "meta": {"next_page_token": "loop"},
+        }
+    )
+    api.queue(
+        {
+            "data": [{"type": "message", "id": "21", "attributes": {}}],
+            "meta": {"next_page_token": "loop"},
+        }
+    )
+    looped = [m.id async for m in client.iter_messages(FRAME)]
+    assert looped == ["20", "21"]
+
+    for bad_max in (0, -1, True, 1.5, float("inf"), "2"):
+        with pytest.raises(ValueError, match="max_pages"):
+            _ = [m async for m in client.iter_messages(FRAME, max_pages=bad_max)]  # type: ignore[arg-type]

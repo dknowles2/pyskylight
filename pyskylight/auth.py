@@ -77,6 +77,7 @@ from .models import Token
 __all__ = [
     "Auth",
     "TokenAuth",
+    "RefreshTokenAuth",
     "PasswordAuth",
     "SkylightAuth",
     "LoginChallenge",
@@ -420,6 +421,193 @@ class TokenAuth(Auth):
         raise AuthenticationError(
             "the supplied access token was rejected and TokenAuth cannot refresh it"
         )
+
+
+def _non_blank(value: str | None) -> bool:
+    """Return True if ``value`` is a non-empty string with non-whitespace characters."""
+    return bool(value and value.strip())
+
+
+def _needs_refresh(token: Token) -> bool:
+    if token.expires_at is None:
+        return False
+    margin = timedelta(seconds=TOKEN_EXPIRY_MARGIN)
+    return datetime.now(token.expires_at.tzinfo) >= token.expires_at - margin
+
+
+class RefreshTokenAuth(Auth):
+    """Authenticates with a persisted OAuth token pair without storing a password.
+
+    Refreshes proactively before expiry (within :data:`~pyskylight.const.TOKEN_EXPIRY_MARGIN`)
+    and on 401/403 via :func:`exchange_refresh_token`, deduplicating concurrent
+    refresh attempts with :meth:`refresh_if_stale`. Never falls back to a
+    password login: if the refresh token is rejected or missing, it raises
+    :class:`~pyskylight.exceptions.AuthenticationError`.
+
+    Args:
+        token: Existing :class:`~pyskylight.models.Token`. Mutually exclusive
+            with ``access_token`` and ``refresh_token``.
+        access_token: Bearer access token. Used when ``token`` is not passed.
+        refresh_token: OAuth refresh token. Used when ``token`` is not passed.
+        device_fingerprint: Stable device fingerprint sent with refresh grants.
+        device_name: Device name sent with refresh grants.
+        on_token: Optional callback invoked with each newly rotated
+            :class:`~pyskylight.models.Token` while the token lock is held; it
+            must not call back into this object. If it raises, the rotated token
+            stays in memory and subsequent token reads retry ``on_token`` until
+            it succeeds.
+        session: Optional :class:`aiohttp.ClientSession` to reuse. Never closed
+            by this class when supplied.
+        base_url: API host URL.
+        timeout: Time limit for refresh/revoke requests, in seconds.
+    """
+
+    def __init__(
+        self,
+        token: Token | None = None,
+        *,
+        access_token: str | None = None,
+        refresh_token: str | None = None,
+        device_fingerprint: str = "",
+        device_name: str = "pyskylight",
+        on_token: Callable[[Token], None] | None = None,
+        session: aiohttp.ClientSession | None = None,
+        base_url: str = BASE_URL,
+        timeout: float = DEFAULT_TIMEOUT,
+    ) -> None:
+        if token is not None and (access_token is not None or refresh_token is not None):
+            raise ValueError("pass either token or access_token/refresh_token, not both")
+        if token is None:
+            if not _non_blank(access_token) and not _non_blank(refresh_token):
+                raise ValueError("pass a Token or non-empty access_token/refresh_token")
+            token = Token(
+                access_token=access_token if access_token and access_token.strip() else "",
+                refresh_token=refresh_token if refresh_token and refresh_token.strip() else None,
+            )
+        elif not _non_blank(token.access_token) and not _non_blank(token.refresh_token):
+            raise ValueError("token must have a non-empty access_token or refresh_token")
+
+        self._token: Token | None = token
+        self._unpersisted = False
+        self._device_fingerprint = device_fingerprint
+        self._device_name = device_name
+        self._on_token = on_token
+        self._session = session
+        self._owns_session = session is None
+        self._base_url = base_url.rstrip("/")
+        self._timeout_seconds = timeout
+        self._timeout = aiohttp.ClientTimeout(total=timeout)
+        self._lock = asyncio.Lock()
+
+    @property
+    def token(self) -> Token | None:
+        """The current token, or ``None`` after :meth:`revoke`."""
+        return self._token
+
+    async def __aenter__(self) -> RefreshTokenAuth:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        """Close the session if this object created it."""
+        if self._owns_session and self._session is not None and not self._session.closed:
+            await self._session.close()
+        if self._owns_session:
+            self._session = None
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            if not self._owns_session:
+                raise AuthenticationError("the supplied aiohttp session is closed")
+            self._session = aiohttp.ClientSession()
+        return self._session
+
+    def _flush_pending_token(self) -> None:
+        if self._unpersisted and self._token is not None and self._on_token is not None:
+            self._on_token(self._token)
+            self._unpersisted = False
+
+    def _accept(self, token: Token) -> Token:
+        self._token = token
+        self._unpersisted = self._on_token is not None
+        self._flush_pending_token()
+        return token
+
+    async def _do_refresh(self) -> Token:
+        if self._token is None:
+            raise AuthenticationError("the token has been revoked")
+        if not _non_blank(self._token.refresh_token):
+            raise AuthenticationError("no refresh token is available to refresh the access token")
+        assert self._token.refresh_token is not None
+        session = await self._get_session()
+        return await exchange_refresh_token(
+            session,
+            self._token.refresh_token,
+            device_fingerprint=self._device_fingerprint,
+            device_name=self._device_name,
+            base_url=self._base_url,
+            timeout=self._timeout_seconds,
+        )
+
+    async def access_token(self) -> str:
+        """Return a valid access token, refreshing proactively if needed."""
+        async with self._lock:
+            if self._token is None:
+                raise AuthenticationError("the token has been revoked")
+            if not _non_blank(self._token.access_token) or _needs_refresh(self._token):
+                return self._accept(await self._do_refresh()).access_token
+            self._flush_pending_token()
+            return self._token.access_token
+
+    async def refresh(self) -> str:
+        """Refresh the access token using the stored refresh token."""
+        async with self._lock:
+            return self._accept(await self._do_refresh()).access_token
+
+    async def refresh_if_stale(self, stale_token: str) -> str:
+        """Refresh unless another caller already replaced ``stale_token``."""
+        async with self._lock:
+            if self._token is None:
+                raise AuthenticationError("the token has been revoked")
+            if _non_blank(self._token.access_token) and self._token.access_token != stale_token:
+                self._flush_pending_token()
+                return self._token.access_token
+            return self._accept(await self._do_refresh()).access_token
+
+    async def revoke(self) -> None:
+        """Revoke the current token on Skylight and clear stored tokens.
+
+        Revokes the access token if present, otherwise the refresh token. Local
+        state is cleared only after the revoke request completes so callers can
+        retry on transient session or transport failures.
+        """
+        async with self._lock:
+            token = self._token
+            if token is None:
+                return
+            to_revoke = (
+                token.access_token if _non_blank(token.access_token) else token.refresh_token
+            )
+            if _non_blank(to_revoke):
+                assert to_revoke is not None
+                session = await self._get_session()
+                async with session.post(
+                    f"{self._base_url}/oauth/revoke",
+                    data={"token": to_revoke, "client_id": CLIENT_ID},
+                    headers={"User-Agent": USER_AGENT},
+                    allow_redirects=False,
+                    timeout=self._timeout,
+                ) as resp:
+                    await resp.read()
+            self._token = None
+            self._unpersisted = False
 
 
 class PasswordAuth(Auth):

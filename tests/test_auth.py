@@ -13,6 +13,7 @@ from aiohttp.test_utils import TestServer
 from pyskylight.auth import (
     Auth,
     PasswordAuth,
+    RefreshTokenAuth,
     TokenAuth,
     _csrf_token,
     _has_control_chars,
@@ -520,5 +521,165 @@ async def test_exchange_helpers_and_null_refresh_preservation():
             assert tok2.refresh_token == "ref-1"
             assert seen[-1]["skylight_api_client_device_fingerprint"] == "fp-1"
             assert seen[-1]["source"] == "web"
+    finally:
+        await server.close()
+
+
+async def test_refresh_token_auth_lifecycle_and_dedupe():
+    import asyncio
+
+    seen: list[dict[str, str]] = []
+    revoked: list[dict[str, str]] = []
+    issued = 0
+    app = web.Application()
+
+    async def token(req: web.Request) -> web.Response:
+        nonlocal issued
+        form = dict(await req.post())
+        seen.append(form)
+        if form.get("refresh_token") == "bad":
+            return web.json_response({"error": "invalid_grant"}, status=400)
+        issued += 1
+        return web.json_response(
+            {
+                "access_token": f"access-{issued}",
+                "refresh_token": f"refresh-{issued}",
+                "expires_in": 3600,
+                "token_type": "Bearer",
+            }
+        )
+
+    async def revoke(req: web.Request) -> web.Response:
+        revoked.append(dict(await req.post()))
+        return web.Response(status=200)
+
+    app.router.add_post("/oauth/token", token)
+    app.router.add_post("/oauth/revoke", revoke)
+    server = TestServer(app, host="localhost")
+    await server.start_server()
+    try:
+        base = str(server.make_url("")).rstrip("/")
+
+        # Validation errors on construction
+        with pytest.raises(ValueError, match="not both"):
+            RefreshTokenAuth(Token(access_token="a"), access_token="b")
+        with pytest.raises(ValueError, match="non-empty"):
+            RefreshTokenAuth()
+        with pytest.raises(ValueError, match="non-empty"):
+            RefreshTokenAuth(Token(access_token=""))
+        with pytest.raises(ValueError, match="non-empty"):
+            RefreshTokenAuth(access_token="   ", refresh_token="  ")
+        with pytest.raises(ValueError, match="non-empty"):
+            RefreshTokenAuth(Token(access_token="   ", refresh_token="  "))
+
+        # Whitespace access_token with valid refresh_token refreshes immediately
+        async with RefreshTokenAuth(
+            access_token="   ", refresh_token="ref-ws", base_url=base
+        ) as auth_ws:
+            assert await auth_ws.access_token() == "access-1"
+            assert issued == 1
+
+        # on_token failure keeps rotated token in memory and retries persistence on next read
+        fail_once = True
+        persisted: list[Token] = []
+
+        def flaky_on_token(tok: Token) -> None:
+            nonlocal fail_once
+            if fail_once:
+                fail_once = False
+                raise OSError("disk full")
+            persisted.append(tok)
+
+        async with RefreshTokenAuth(
+            access_token="stale",
+            refresh_token="ref-flaky",
+            on_token=flaky_on_token,
+            base_url=base,
+        ) as auth_flaky:
+            with pytest.raises(OSError, match="disk full"):
+                await auth_flaky.refresh()
+            # Next call retries on_token without re-refreshing the already-rotated token
+            assert await auth_flaky.refresh_if_stale("stale") == "access-2"
+            assert len(persisted) == 1 and persisted[0].access_token == "access-2"
+            assert issued == 2
+
+        # Proactive refresh + on_token callback + concurrent refresh_if_stale dedupe
+        stored: list[Token] = []
+        expiring = Token(
+            access_token="old",
+            refresh_token="ref-0",
+            expires_at=datetime.now(UTC) + timedelta(seconds=10),
+        )
+        async with RefreshTokenAuth(
+            expiring,
+            device_fingerprint="fp-9",
+            device_name="HA",
+            on_token=stored.append,
+            base_url=base,
+        ) as auth:
+            assert await auth.access_token() == "access-3"
+            assert auth.token is not None and auth.token.refresh_token == "refresh-3"
+            assert len(stored) == 1
+            assert seen[-1]["skylight_api_client_device_fingerprint"] == "fp-9"
+            assert seen[-1]["skylight_api_client_device_name"] == "HA"
+
+            # Subsequent call reuses valid token
+            assert await auth.access_token() == "access-3"
+            assert issued == 3
+
+            # Concurrent refresh_if_stale refreshes only once
+            results = await asyncio.gather(*(auth.refresh_if_stale("access-3") for _ in range(4)))
+            assert results == ["access-4"] * 4
+            assert issued == 4
+
+            # Direct refresh forces rotation
+            assert await auth.refresh() == "access-5"
+            assert issued == 5
+
+            # Revoke clears token and blocks further use
+            await auth.revoke()
+            assert auth.token is None
+            assert len(revoked) == 1 and revoked[0]["token"] == "access-5"
+            await auth.revoke()  # second revoke is a no-op
+            with pytest.raises(AuthenticationError, match="revoked"):
+                await auth.access_token()
+            with pytest.raises(AuthenticationError, match="revoked"):
+                await auth.refresh()
+            with pytest.raises(AuthenticationError, match="revoked"):
+                await auth.refresh_if_stale("access-5")
+
+        # Refresh-token-only revoke sends refresh_token to /oauth/revoke
+        async with RefreshTokenAuth(refresh_token="ref-only-revoke", base_url=base) as auth_rev:
+            await auth_rev.revoke()
+            assert revoked[-1]["token"] == "ref-only-revoke"
+            assert auth_rev.token is None
+
+        # Refresh-token-only construction (no access_token yet)
+        async with RefreshTokenAuth(refresh_token="ref-start", base_url=base) as auth2:
+            assert await auth2.access_token() == "access-6"
+
+        # Rejected refresh raises AuthenticationError (never password login)
+        async with RefreshTokenAuth(
+            access_token="stale", refresh_token="bad", base_url=base
+        ) as auth3:
+            with pytest.raises(AuthenticationError, match="invalid_grant"):
+                await auth3.refresh()
+
+        # Missing refresh token raises AuthenticationError on refresh
+        async with RefreshTokenAuth(access_token="only", base_url=base) as auth4:
+            assert await auth4.access_token() == "only"
+            with pytest.raises(AuthenticationError, match="no refresh token"):
+                await auth4.refresh()
+
+        # Supplied closed session raises AuthenticationError and does not wipe token on revoke
+        closed_session = aiohttp.ClientSession()
+        await closed_session.close()
+        auth5 = RefreshTokenAuth(refresh_token="ref-0", session=closed_session, base_url=base)
+        with pytest.raises(AuthenticationError, match="session is closed"):
+            await auth5.access_token()
+        with pytest.raises(AuthenticationError, match="session is closed"):
+            await auth5.revoke()
+        assert auth5.token is not None
+        await auth5.close()
     finally:
         await server.close()
