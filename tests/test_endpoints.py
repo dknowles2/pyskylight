@@ -56,6 +56,12 @@ VERB_EXCEPTIONS = {
     "start_device_sleep": "POST",
     "end_device_sleep": "POST",
     "set_device_sleeping": "POST",
+    "delete_chores": "POST",
+    "delete_messages": "POST",
+    "copy_message_to_frames": "POST",
+    "update_album": "PATCH",
+    "remove_messages_from_album": "POST",
+    "set_default_source_calendar": "POST",
 }
 
 EXPECTED_METHOD = {

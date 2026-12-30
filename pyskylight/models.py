@@ -160,10 +160,10 @@ class Chore(ApiObject):
 
     A chore that is up for grabs (:attr:`up_for_grabs`) has no
     :attr:`category_id`. It belongs to nobody until somebody claims it. The
-    Skylight app shows these chores under "Up for Grabs". Only
-    :meth:`~pyskylight.client.Skylight.get_all_chores` returns them.
-    :meth:`~pyskylight.client.Skylight.get_chores` does not. To complete one, you
-    must give the profile that did the chore.
+    Skylight app shows these chores under "Up for Grabs". Pass
+    ``include_up_for_grabs=True`` to :meth:`~pyskylight.client.Skylight.get_chores`
+    or call :meth:`~pyskylight.client.Skylight.get_all_chores` to retrieve them.
+    To complete one, you must give the profile that did the chore.
     """
 
     chore_id: str | None = field(default=None, metadata=alias("group"))
@@ -426,6 +426,7 @@ class Frame(ApiObject):
     gift_recipient_name: str | None = None
     trialing: bool | None = None
     trial_expires_at: datetime | None = None
+    plus_trial_offers: list[dict[str, Any]] | None = None
     assistant_household_id: str | None = None
     hardware_model: str | None = None
     owner_name: str | None = None

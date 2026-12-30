@@ -306,7 +306,7 @@ async def test_upload_media_rejects_malformed_credentials(api, bad_data):
 async def test_upload_media_and_notify_reject_bad_args(api):
     async with Skylight(TokenAuth("t"), base_url=api.url) as client:
         for args, match in [
-            (("1", b"img", "png", "image/png"), "sequence of frame ids"),
+            (("1", b"img", "png", "image/png"), "sequence of ids"),
             (([], b"img", "png", "image/png"), "non-empty sequence"),
             (([None], b"img", "png", "image/png"), "string or int"),
             (([0], b"img", "png", "image/png"), "must be positive"),
@@ -329,7 +329,7 @@ async def test_upload_media_and_notify_reject_bad_args(api):
         ]:
             with pytest.raises(ValueError, match=match):
                 await client.notify_media_upload(["1"], "bucket", "k", bad_etag, "png")
-        with pytest.raises(ValueError, match="sequence of frame ids"):
+        with pytest.raises(ValueError, match="sequence of ids"):
             await client.notify_media_upload("1", "bucket", "k", "abc", "png")
         with pytest.raises(ValueError, match="invalid media file extension"):
             await client.notify_media_upload(["1"], "bucket", "k", "abc", "bad/ext")

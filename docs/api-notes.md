@@ -160,12 +160,11 @@ type is `approved_viewer_frame`. For this reason, `get_calendar_frames()` and
 `today_timed`, `any_day`, and `future`. Each group is a separate `{data, included}` document.
 The model for this response is `ChoreGroups`.
 
-**"Up for Grabs" chores are only in `/chores/all`.** A chore with `up_for_grabs: true` has no
-category, because it belongs to nobody until somebody claims it. `GET /chores` never returned
-one. We requested today, today plus late chores, and a full week. None of the results
-contained a chore without a category, but `/chores/all` contained eight. `GET /chores` also
-rejects `up_for_grabs` and `filter` as query parameters (`422`), so you cannot ask for these
-chores. Use `get_all_chores()`, then use `Chore.unassigned` to find them.
+**"Up for Grabs" chores require `include_up_for_grabs=true` or `/chores/all`.** A
+chore with `up_for_grabs: true` has no category, because it belongs to nobody
+until somebody claims it. Without `include_up_for_grabs=true`, `GET /chores`
+omits them; pass `include_up_for_grabs=True` to `get_chores()` (as the web app
+does) or use `get_all_chores()`, then check `Chore.unassigned`.
 
 **To make a chore up for grabs, you must send two fields together.**
 `PUT /api/frames/{id}/chores/{id}` with `{"up_for_grabs": true}` returns `200` and changes

@@ -889,3 +889,145 @@ async def test_meals_crud_and_sittings(client, api):
     api.queue({"data": []})
     await client.get_meal_sittings(FRAME, "2027-01-01", "2027-01-07")
     assert api.last.query["include"] == "meal_category,meal_recipe"
+
+
+async def test_query_params_and_237_endpoints(client, api):
+    api.queue({"data": []})
+    await client.get_chores(FRAME, include_up_for_grabs=True)
+    assert api.last.query == {"include_up_for_grabs": "true"}
+
+    api.queue({"data": []})
+    await client.get_chores(FRAME, include_up_for_grabs=False)
+    assert api.last.query == {"include_up_for_grabs": "false"}
+
+    api.queue({"data": []})
+    await client.get_categories(FRAME, include_profiles=True)
+    assert api.last.query == {"include_profiles": "true"}
+
+    api.queue({"data": []})
+    await client.get_categories(FRAME, include_profiles=False)
+    assert api.last.query == {"include_profiles": "false"}
+
+    # Default omits include; explicit include sends it
+    api.queue({"data": {"type": "list", "id": "1", "attributes": {}}, "included": []})
+    await client.get_list(FRAME, 1)
+    assert api.last.query == {}
+
+    api.queue({"data": {"type": "list", "id": "1", "attributes": {}}, "included": []})
+    await client.get_list(FRAME, 1, include=["list_items"])
+    assert api.last.query == {"include": "list_items"}
+
+    api.queue({"data": []})
+    await client.get_rewards(
+        FRAME,
+        redeemed_at_min="2026-01-01T00:00:00Z",
+        redeemed_at_max=datetime(2026, 2, 1, 0, 0, tzinfo=UTC),
+    )
+    assert api.last.query == {
+        "redeemed_at_min": "2026-01-01T00:00:00Z",
+        "redeemed_at_max": "2026-02-01T00:00:00+00:00",
+    }
+
+    api.queue({"data": {"type": "chore", "id": "1", "attributes": {"status": "complete"}}})
+    await client.complete_chore(
+        FRAME,
+        1,
+        instance_date=datetime(2026, 8, 8, 9, 0, tzinfo=UTC),
+        completed_on=datetime(2026, 8, 8, 10, 0, tzinfo=UTC),
+    )
+    assert api.last.body == {
+        "status": "complete",
+        "instance_date": "2026-08-08",
+        "completed_on": "2026-08-08",
+    }
+
+    with pytest.raises(ValueError, match="completed_on"):
+        await client.uncomplete_chore(FRAME, 1, completed_on="2026-08-08")
+    with pytest.raises(ValueError, match="completed_on"):
+        await client.set_chore_status(FRAME, 1, "pending", completed_on="2026-08-08")
+
+    api.queue({"data": []})
+    await client.get_messages(FRAME, page_token="MESSAGES_START", page=2)
+    assert api.last.query == {"page_token": "MESSAGES_START", "page": "2"}
+
+    api.queue(None, status=204)
+    await client.delete_chores(FRAME, [1, "2"])
+    assert api.last.method == "POST"
+    assert api.last.path == f"/api/frames/{FRAME}/chores/destroy_multiple"
+    assert api.last.body == {"ids": ["1", "2"]}
+
+    with pytest.raises(ValueError, match="chore_ids"):
+        await client.delete_chores(FRAME, [])
+
+    api.queue({"data": {"id": "7"}})
+    await client.get_linked_task_group(FRAME, 7)
+    assert api.last.method == "GET"
+    assert api.last.path == f"/api/frames/{FRAME}/linked_task_groups/7"
+
+    api.queue({"data": ["10", "11"]})
+    await client.get_message_ids(FRAME)
+    assert api.last.method == "GET"
+    assert api.last.path == f"/api/frames/{FRAME}/messages/all_ids"
+
+    api.queue(None, status=204)
+    await client.delete_messages(FRAME, [10, 11])
+    assert api.last.method == "POST"
+    assert api.last.path == f"/api/frames/{FRAME}/messages/destroy_multiple"
+    assert api.last.body == {"ids": ["10", "11"]}
+
+    with pytest.raises(ValueError, match="message_ids"):
+        await client.delete_messages(FRAME, "10")
+
+    api.queue({"data": {}})
+    await client.copy_message_to_frames(FRAME, 10, ["999"])
+    assert api.last.method == "POST"
+    assert api.last.path == f"/api/frames/{FRAME}/messages/10/copy_to_frames"
+    assert api.last.body == {"frame_ids": ["999"]}
+
+    api.queue({"data": []})
+    await client.get_message_comments(FRAME, 10)
+    assert api.last.path == f"/api/frames/{FRAME}/messages/10/comments"
+
+    api.queue({"data": {"id": "99"}})
+    await client.create_message_comment(FRAME, 10, "Nice!", author_id=None)
+    assert api.last.method == "POST"
+    assert api.last.path == f"/api/frames/{FRAME}/messages/10/comments"
+    assert api.last.body == {"body": "Nice!"}
+
+    api.queue(None, status=204)
+    await client.delete_message_comment(FRAME, 10, 99)
+    assert api.last.method == "DELETE"
+    assert api.last.path == f"/api/frames/{FRAME}/messages/10/comments/99"
+
+    api.queue({"data": []})
+    await client.get_message_likes(FRAME, 10)
+    assert api.last.path == f"/api/frames/{FRAME}/messages/10/likes"
+
+    api.queue({"data": {"id": "5"}})
+    await client.update_album(FRAME, 5, title="Summer", cover_id=None)
+    assert api.last.method == "PATCH"
+    assert api.last.path == f"/api/frames/{FRAME}/albums/5"
+    assert api.last.body == {"title": "Summer", "cover_id": None}
+
+    api.queue({"data": {}})
+    await client.add_messages_to_album(FRAME, 5, [10, 11])
+    assert api.last.path == f"/api/frames/{FRAME}/albums/add_to"
+    assert api.last.body == {"album_id": "5", "message_ids": ["10", "11"]}
+
+    api.queue({"data": {}})
+    await client.remove_messages_from_album(FRAME, 5, [10])
+    assert api.last.path == f"/api/frames/{FRAME}/albums/remove_from"
+    assert api.last.body == {"album_id": "5", "message_ids": ["10"]}
+
+    api.queue({"data": {}})
+    await client.set_default_source_calendar(FRAME, 77)
+    assert api.last.path == f"/api/frames/{FRAME}/source_calendars/set_default_for_new_events"
+    assert api.last.body == {"source_calendar_id": "77"}
+
+    api.queue({"data": []})
+    await client.get_source_calendar_categorizations(FRAME)
+    assert api.last.path == f"/api/frames/{FRAME}/source_calendar_categorizations"
+
+    api.queue({"data": []})
+    await client.get_recent_invited_emails(FRAME)
+    assert api.last.path == f"/api/frames/{FRAME}/calendar_events/recent_invited_emails"
