@@ -285,3 +285,24 @@ def test_is_buddy_reads_the_role_attribute():
     # For a calendar display, the field exists and is null.
     assert not device(role=None, nightlight=True).is_buddy
     assert not device().is_buddy
+
+
+def test_frame_plus_trial_offers_handles_absent_null_and_list():
+    from pyskylight.models import Frame
+
+    absent = Frame.from_resource({"type": "frame", "id": "1", "attributes": {}})
+    assert absent.plus_trial_offers is None
+
+    null_val = Frame.from_resource(
+        {"type": "frame", "id": "1", "attributes": {"plus_trial_offers": None}}
+    )
+    assert null_val.plus_trial_offers is None
+
+    populated = Frame.from_resource(
+        {
+            "type": "frame",
+            "id": "1",
+            "attributes": {"plus_trial_offers": [{"plan": "annual", "days": 30}]},
+        }
+    )
+    assert populated.plus_trial_offers == [{"plan": "annual", "days": 30}]

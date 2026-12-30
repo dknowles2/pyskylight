@@ -154,25 +154,28 @@ def _nudge_rrule(value: Any) -> str | None:
     return value
 
 
-def _validate_frame_ids(frame_ids: Any) -> list[str]:
-    """Validate and normalize a non-empty sequence of frame ids to strings."""
-    if isinstance(frame_ids, (str, bytes, bytearray, memoryview)) or not isinstance(
-        frame_ids, Sequence
-    ):
-        raise ValueError("frame_ids must be a sequence of frame ids")
+def _validate_id_list(values: Any, field_name: str) -> list[str]:
+    """Validate and normalize a non-empty sequence of record ids to strings."""
+    if isinstance(values, (str, bytes, bytearray, memoryview)) or not isinstance(values, Sequence):
+        raise ValueError(f"{field_name} must be a sequence of ids")
     out: list[str] = []
-    for item in frame_ids:
+    for item in values:
         if not isinstance(item, (str, int)) or isinstance(item, bool):
-            raise ValueError(f"frame_ids entry must be a string or int, got {item!r}")
+            raise ValueError(f"{field_name} entry must be a string or int, got {item!r}")
         if isinstance(item, int) and item <= 0:
-            raise ValueError(f"frame_ids integer entry must be positive, got {item!r}")
+            raise ValueError(f"{field_name} integer entry must be positive, got {item!r}")
         text = str(item).strip()
         if not text:
-            raise ValueError("frame_ids entries must not be blank")
+            raise ValueError(f"{field_name} entries must not be blank")
         out.append(text)
     if not out:
-        raise ValueError("frame_ids must be a non-empty sequence of frame ids")
+        raise ValueError(f"{field_name} must be a non-empty sequence of ids")
     return out
+
+
+def _validate_frame_ids(frame_ids: Any) -> list[str]:
+    """Validate and normalize a non-empty sequence of frame ids to strings."""
+    return _validate_id_list(frame_ids, "frame_ids")
 
 
 def _normalize_etag(etag: Any) -> str:
@@ -511,9 +514,16 @@ class Skylight:
 
     # ------------------------------------------------------------- categories
 
-    async def get_categories(self, frame_id: str | int) -> list[Category]:
+    async def get_categories(
+        self, frame_id: str | int, *, include_profiles: bool | None = None
+    ) -> list[Category]:
         """List family member profiles on a frame."""
-        return Category.from_document(await self._get(f"{API_PREFIX}/frames/{frame_id}/categories"))
+        return Category.from_document(
+            await self._get(
+                f"{API_PREFIX}/frames/{frame_id}/categories",
+                include_profiles=include_profiles,
+            )
+        )
 
     async def get_category(self, frame_id: str | int, category_id: str | int) -> Category:
         """Get one family member profile."""
@@ -570,6 +580,7 @@ class Skylight:
         after: date | str | None = None,
         before: date | str | None = None,
         include_late: bool | None = None,
+        include_up_for_grabs: bool | None = None,
         linked_to_profile: bool = False,
     ) -> list[Chore]:
         """List chore occurrences for a frame within a date range.
@@ -579,6 +590,7 @@ class Skylight:
             after: First date to include.
             before: Last date to include.
             include_late: Also include overdue occurrences from before ``after``.
+            include_up_for_grabs: Also include unclaimed up-for-grabs chores.
             linked_to_profile: Include only chores that are linked to a family profile.
         """
         return Chore.from_document(
@@ -587,6 +599,7 @@ class Skylight:
                 after=after,
                 before=before,
                 include_late=include_late,
+                include_up_for_grabs=include_up_for_grabs,
                 filter="linked_to_profile" if linked_to_profile else None,
             )
         )
@@ -743,6 +756,19 @@ class Skylight:
             json=_body(apply_to=apply_to) or None,
         )
 
+    async def delete_chores(self, frame_id: str | int, chore_ids: Sequence[str | int]) -> None:
+        """Delete multiple chores at once (observed in Skylight Android 2.37.0; unverified)."""
+        ids = _validate_id_list(chore_ids, "chore_ids")
+        await self.request(
+            "POST",
+            f"{API_PREFIX}/frames/{frame_id}/chores/destroy_multiple",
+            json={"ids": ids},
+        )
+
+    async def get_linked_task_group(self, frame_id: str | int, group_id: str | int) -> _JSON:
+        """Get a linked task group (observed in Skylight Android 2.37.0; unverified)."""
+        return await self._get(f"{API_PREFIX}/frames/{frame_id}/linked_task_groups/{group_id}")
+
     async def move_chore(
         self,
         frame_id: str | int,
@@ -780,6 +806,7 @@ class Skylight:
         *,
         instance_date: date | str | None = None,
         instance_time: str | None = None,
+        completed_on: date | str | None = None,
         **fields: Any,
     ) -> Chore:
         """Mark a chore complete or pending.
@@ -799,6 +826,8 @@ class Skylight:
                 :attr:`~pyskylight.models.Chore.start_time` without changes. If
                 it is missing, the API returns ``422 instance_time can't be
                 blank``.
+            completed_on: Local date (``YYYY-MM-DD``) when the chore was
+                completed. Omit when marking pending.
             **fields: Any other completion fields, sent without changes.
 
         Note:
@@ -811,14 +840,17 @@ class Skylight:
               to nobody, so the API must record who did it. See
               :attr:`~pyskylight.models.Chore.up_for_grabs`.
         """
+        if status == ChoreStatus.PENDING and completed_on is not None:
+            raise ValueError("do not pass completed_on when marking a chore pending")
         return Chore.one_from_document(
             await self.request(
                 "PUT",
                 f"{API_PREFIX}/frames/{frame_id}/chores/{chore_id}/completions",
                 json=_body(
                     status=status,
-                    instance_date=_fmt(instance_date) if instance_date is not None else None,
+                    instance_date=_fmt_date(instance_date) if instance_date is not None else None,
                     instance_time=instance_time,
+                    completed_on=_fmt_date(completed_on) if completed_on is not None else None,
                     **fields,
                 ),
             )
@@ -831,6 +863,7 @@ class Skylight:
         *,
         instance_date: date | str | None = None,
         instance_time: str | None = None,
+        completed_on: date | str | None = None,
         **fields: Any,
     ) -> Chore:
         """Mark a chore complete.
@@ -843,6 +876,7 @@ class Skylight:
             instance_time: Time of the occurrence. This is required if the chore
                 has a time of day. Pass
                 :attr:`~pyskylight.models.Chore.start_time` without changes.
+            completed_on: Local date (``YYYY-MM-DD``) when the chore was done.
             **fields: Any other completion fields.
         """
         return await self.set_chore_status(
@@ -851,6 +885,7 @@ class Skylight:
             ChoreStatus.COMPLETE,
             instance_date=instance_date,
             instance_time=instance_time,
+            completed_on=completed_on,
             **fields,
         )
 
@@ -955,9 +990,24 @@ class Skylight:
         """
         return SkylightList.from_document(await self._get(f"{API_PREFIX}/frames/{frame_id}/lists"))
 
-    async def get_list(self, frame_id: str | int, list_id: str | int) -> SkylightList:
-        """Get a list, including its items and sections."""
-        payload = await self._get(f"{API_PREFIX}/frames/{frame_id}/lists/{list_id}")
+    async def get_list(
+        self,
+        frame_id: str | int,
+        list_id: str | int,
+        *,
+        include: Sequence[str] | str | None = None,
+    ) -> SkylightList:
+        """Get a list, including its items and sections.
+
+        Args:
+            frame_id: The frame the list belongs to.
+            list_id: The list to fetch.
+            include: Optional related resources to include (for example
+                ``"list_items"``). Omitted by default for backward compatibility.
+        """
+        payload = await self._get(
+            f"{API_PREFIX}/frames/{frame_id}/lists/{list_id}", include=include
+        )
         document = Document(payload)
         sections = document.meta.get("sections")
         return dataclasses.replace(
@@ -1220,6 +1270,26 @@ class Skylight:
             "DELETE", f"{API_PREFIX}/frames/{frame_id}/source_calendars/{calendar_id}"
         )
 
+    async def set_default_source_calendar(
+        self, frame_id: str | int, calendar_id: str | int
+    ) -> _JSON:
+        """Set the default source calendar for new events (observed in 2.37.0; unverified)."""
+        return await self.request(
+            "POST",
+            f"{API_PREFIX}/frames/{frame_id}/source_calendars/set_default_for_new_events",
+            json={"source_calendar_id": str(calendar_id)},
+        )
+
+    async def get_source_calendar_categorizations(self, frame_id: str | int) -> _JSON:
+        """List calendar-to-profile categorizations (observed in 2.37.0; unverified)."""
+        return await self._get(f"{API_PREFIX}/frames/{frame_id}/source_calendar_categorizations")
+
+    async def get_recent_invited_emails(self, frame_id: str | int) -> _JSON:
+        """List recently invited calendar event emails (observed in 2.37.0; unverified)."""
+        return await self._get(
+            f"{API_PREFIX}/frames/{frame_id}/calendar_events/recent_invited_emails"
+        )
+
     async def get_calendar_accounts(self, frame_id: str | int) -> _JSON:
         """List connected calendar accounts (Google, Apple, ...)."""
         return await self._get(f"{API_PREFIX}/frames/{frame_id}/calendars")
@@ -1422,17 +1492,24 @@ class Skylight:
     # ---------------------------------------------------------------- rewards
 
     async def get_rewards(
-        self, frame_id: str | int, *, redeemed_at_min: datetime | str | None = None
+        self,
+        frame_id: str | int,
+        *,
+        redeemed_at_min: datetime | str | None = None,
+        redeemed_at_max: datetime | str | None = None,
     ) -> list[Reward]:
         """List rewards.
 
         Args:
             frame_id: The frame to query.
             redeemed_at_min: Include only rewards that were redeemed at or after this time.
+            redeemed_at_max: Include only rewards that were redeemed at or before this time.
         """
         return Reward.from_document(
             await self._get(
-                f"{API_PREFIX}/frames/{frame_id}/rewards", redeemed_at_min=redeemed_at_min
+                f"{API_PREFIX}/frames/{frame_id}/rewards",
+                redeemed_at_min=redeemed_at_min,
+                redeemed_at_max=redeemed_at_max,
             )
         )
 
@@ -1748,19 +1825,32 @@ class Skylight:
 
     # ------------------------------------------------------ photos & messages
 
-    async def get_messages(self, frame_id: str | int, **params: Any) -> list[Message]:
+    async def get_messages(
+        self,
+        frame_id: str | int,
+        *,
+        page_token: str | None = None,
+        **params: Any,
+    ) -> list[Message]:
         """List the photos on the frame, with the newest first.
 
         Args:
             frame_id: The frame to query.
-            **params: Query parameters. Use ``page`` to select a page. Each page
-                has 30 photos, and you cannot change this. The API ignores
-                ``per_page`` and ``limit``. In the response of the API,
-                ``meta.num_pages`` is the number of pages.
+            page_token: Optional pagination token (for example ``"MESSAGES_START"``
+                or ``meta.next_page_token`` from a previous page).
+            **params: Additional query parameters such as ``page``.
         """
         return Message.from_document(
-            await self._get(f"{API_PREFIX}/frames/{frame_id}/messages", **params)
+            await self._get(
+                f"{API_PREFIX}/frames/{frame_id}/messages",
+                page_token=page_token,
+                **params,
+            )
         )
+
+    async def get_message_ids(self, frame_id: str | int) -> _JSON:
+        """List all photo/message ids on a frame (observed in 2.37.0; unverified)."""
+        return await self._get(f"{API_PREFIX}/frames/{frame_id}/messages/all_ids")
 
     async def get_message(self, frame_id: str | int, message_id: str | int) -> Message:
         """Get one message."""
@@ -1782,6 +1872,53 @@ class Skylight:
         """Delete a message."""
         await self.request("DELETE", f"{API_PREFIX}/frames/{frame_id}/messages/{message_id}")
 
+    async def delete_messages(self, frame_id: str | int, message_ids: Sequence[str | int]) -> None:
+        """Delete multiple photos/messages at once (observed in 2.37.0; unverified)."""
+        ids = _validate_id_list(message_ids, "message_ids")
+        await self.request(
+            "POST",
+            f"{API_PREFIX}/frames/{frame_id}/messages/destroy_multiple",
+            json={"ids": ids},
+        )
+
+    async def copy_message_to_frames(
+        self, frame_id: str | int, message_id: str | int, frame_ids: Sequence[str | int]
+    ) -> _JSON:
+        """Copy a photo/message to other frames (observed in 2.37.0; unverified)."""
+        frames = _validate_frame_ids(frame_ids)
+        return await self.request(
+            "POST",
+            f"{API_PREFIX}/frames/{frame_id}/messages/{message_id}/copy_to_frames",
+            json={"frame_ids": frames},
+        )
+
+    async def get_message_comments(self, frame_id: str | int, message_id: str | int) -> _JSON:
+        """List comments on a photo/message (observed in 2.37.0; unverified)."""
+        return await self._get(f"{API_PREFIX}/frames/{frame_id}/messages/{message_id}/comments")
+
+    async def create_message_comment(
+        self, frame_id: str | int, message_id: str | int, body: str, **fields: Any
+    ) -> _JSON:
+        """Add a comment to a photo/message (observed in 2.37.0; unverified)."""
+        return await self.request(
+            "POST",
+            f"{API_PREFIX}/frames/{frame_id}/messages/{message_id}/comments",
+            json=_body(body=body, **fields),
+        )
+
+    async def delete_message_comment(
+        self, frame_id: str | int, message_id: str | int, comment_id: str | int
+    ) -> None:
+        """Delete a comment on a photo/message (observed in 2.37.0; unverified)."""
+        await self.request(
+            "DELETE",
+            f"{API_PREFIX}/frames/{frame_id}/messages/{message_id}/comments/{comment_id}",
+        )
+
+    async def get_message_likes(self, frame_id: str | int, message_id: str | int) -> _JSON:
+        """List likes on a photo/message (observed in 2.37.0; unverified)."""
+        return await self._get(f"{API_PREFIX}/frames/{frame_id}/messages/{message_id}/likes")
+
     async def get_albums(self, frame_id: str | int) -> _JSON:
         """List albums."""
         return await self._get(f"{API_PREFIX}/frames/{frame_id}/albums")
@@ -1796,6 +1933,34 @@ class Skylight:
         """
         return await self.request(
             "POST", f"{API_PREFIX}/frames/{frame_id}/albums", json=_body(title=title, **fields)
+        )
+
+    async def update_album(self, frame_id: str | int, album_id: str | int, **fields: Any) -> _JSON:
+        """Update an album (observed in 2.37.0; unverified)."""
+        return await self.request(
+            "PATCH", f"{API_PREFIX}/frames/{frame_id}/albums/{album_id}", json=fields
+        )
+
+    async def add_messages_to_album(
+        self, frame_id: str | int, album_id: str | int, message_ids: Sequence[str | int]
+    ) -> _JSON:
+        """Add photos/messages to an album (observed in 2.37.0; unverified)."""
+        ids = _validate_id_list(message_ids, "message_ids")
+        return await self.request(
+            "POST",
+            f"{API_PREFIX}/frames/{frame_id}/albums/add_to",
+            json={"album_id": str(album_id), "message_ids": ids},
+        )
+
+    async def remove_messages_from_album(
+        self, frame_id: str | int, album_id: str | int, message_ids: Sequence[str | int]
+    ) -> _JSON:
+        """Remove photos/messages from an album (observed in 2.37.0; unverified)."""
+        ids = _validate_id_list(message_ids, "message_ids")
+        return await self.request(
+            "POST",
+            f"{API_PREFIX}/frames/{frame_id}/albums/remove_from",
+            json={"album_id": str(album_id), "message_ids": ids},
         )
 
     async def delete_album(self, frame_id: str | int, album_id: str | int) -> None:
