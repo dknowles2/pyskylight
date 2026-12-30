@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import re
 import time
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
@@ -13,7 +14,16 @@ from typing import Any
 import aiohttp
 
 from .auth import Auth
-from .const import API_PREFIX, API_VERSION, BASE_URL, DEFAULT_TIMEOUT, USER_AGENT
+from .const import (
+    API_PREFIX,
+    API_VERSION,
+    BASE_URL,
+    DEFAULT_TIMEOUT,
+    NUDGE_API_VERSION,
+    USER_AGENT,
+    WEB_ORIGIN,
+    WEB_REFERER,
+)
 from .exceptions import (
     ApiError,
     NotAuthorizedError,
@@ -35,6 +45,7 @@ from .models import (
     MealCategory,
     Message,
     Nudge,
+    NudgeDelivery,
     Recipe,
     Reward,
     RewardPoint,
@@ -42,6 +53,7 @@ from .models import (
     SourceCalendar,
     TaskBoxItem,
     User,
+    VoiceKind,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -50,6 +62,90 @@ __all__ = ["Skylight"]
 
 #: Decoded JSON from an endpoint whose response format we do not know yet.
 _JSON = Any
+
+_INT_ID_RE = re.compile(r"[1-9][0-9]*")
+
+#: Headers that gate delivery on Messages (nudges) routes.
+_NUDGE_HEADERS: Mapping[str, str] = {
+    "User-Agent": USER_AGENT,
+    "Skylight-Api-Version": NUDGE_API_VERSION,
+    "Origin": WEB_ORIGIN,
+    "Referer": WEB_REFERER,
+}
+
+
+def _nudge_deliver_at(value: datetime | str) -> str:
+    """Validate that ``deliver_at`` is an offset-aware ISO 8601 timestamp."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise ValueError(
+                "deliver_at must be timezone-aware (naive timestamps are stored as UTC)"
+            )
+        return value.isoformat()
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("deliver_at must be an offset-aware ISO 8601 timestamp")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as err:
+        raise ValueError(f"deliver_at is not a valid ISO 8601 timestamp: {value!r}") from err
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValueError("deliver_at must include a timezone offset (such as Z or -05:00)")
+    return value
+
+
+def _nudge_category_id(value: Any, field_name: str) -> int:
+    """Convert one category id to a positive integer as required by the nudges API."""
+    if isinstance(value, int) and not isinstance(value, bool):
+        if value > 0:
+            return value
+        raise ValueError(f"{field_name} must be a positive integer category id, got {value!r}")
+    if isinstance(value, str) and _INT_ID_RE.fullmatch(value):
+        return int(value)
+    raise ValueError(f"{field_name} must be a positive integer category id, got {value!r}")
+
+
+def _nudge_category_ids(values: Any) -> list[int]:
+    """Validate and convert ``category_ids`` to a list of positive integers."""
+    if isinstance(values, (str, bytes, bytearray, memoryview)) or not isinstance(values, Sequence):
+        raise ValueError("category_ids must be a sequence of positive integer category ids")
+    return [_nudge_category_id(v, "category_ids") for v in values]
+
+
+def _nudge_device_ids(values: Any) -> list[str]:
+    """Validate and convert ``device_ids`` to a list of non-empty strings."""
+    if isinstance(values, (str, bytes, bytearray, memoryview)) or not isinstance(values, Sequence):
+        raise ValueError("device_ids must be a sequence of device ids")
+    out: list[str] = []
+    for value in values:
+        if not isinstance(value, (str, int)) or isinstance(value, bool):
+            raise ValueError(f"device_ids entry must be a string or int, got {value!r}")
+        if isinstance(value, int) and value <= 0:
+            raise ValueError(f"device_ids integer entry must be positive, got {value!r}")
+        text = str(value).strip()
+        if not text:
+            raise ValueError("device_ids entries must not be blank")
+        out.append(text)
+    return out
+
+
+def _nudge_voice_kind(value: Any) -> str:
+    """Validate ``voice_kind`` against the values the API accepts."""
+    if not isinstance(value, str) or value not in VoiceKind.ALL:
+        allowed = ", ".join(VoiceKind.ALL)
+        raise ValueError(f"voice_kind must be one of {allowed}; got {value!r}")
+    return value
+
+
+def _nudge_bool(value: Any, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a bool, got {value!r}")
+    return value
+
+
+def _nudge_rrule(value: Any) -> str | None:
+    if value is not None and not isinstance(value, str):
+        raise ValueError(f"rrule must be a string or None, got {value!r}")
+    return value
 
 
 def _fmt(value: Any) -> str:
@@ -159,6 +255,7 @@ class Skylight:
         *,
         params: Mapping[str, str] | None = None,
         json: Any = None,
+        headers: Mapping[str, str] | None = None,
     ) -> Any:
         """Send an authenticated request to any API path.
 
@@ -167,6 +264,7 @@ class Skylight:
             path: Path on the API host, for example ``/api/frames``.
             params: Query parameters. The values must be strings.
             json: Request body, which is sent as JSON.
+            headers: Optional extra headers merged over the default request headers.
 
         Returns:
             The decoded JSON body, or ``None`` if the response is empty.
@@ -180,12 +278,14 @@ class Skylight:
             ApiError: On any other error status.
         """
         token = await self._auth.access_token()
-        result = await self._send(method, path, token, params, json)
+        result = await self._send(method, path, token, params, json, headers=headers)
         if result is not _RETRY:
             return result
         # The API rejected the token. Get a new token and try one more time.
         token = await self._auth.refresh_if_stale(token)
-        result = await self._send(method, path, token, params, json, allow_retry=False)
+        result = await self._send(
+            method, path, token, params, json, headers=headers, allow_retry=False
+        )
         return None if result is _RETRY else result
 
     async def _send(
@@ -195,16 +295,26 @@ class Skylight:
         token: str,
         params: Mapping[str, str] | None,
         json: Any,
+        *,
+        headers: Mapping[str, str] | None = None,
         allow_retry: bool = True,
     ) -> Any:
         url = f"{self._base_url}{path}"
         started = time.monotonic()
+        req_headers = self._headers(token)
+        if headers:
+            lower_map = {k.lower(): k for k in req_headers}
+            for key, value in headers.items():
+                if existing := lower_map.get(key.lower()):
+                    del req_headers[existing]
+                req_headers[key] = value
+                lower_map[key.lower()] = key
         async with self._get_session().request(
             method,
             url,
             params=dict(params) if params else None,
             json=json,
-            headers=self._headers(token),
+            headers=req_headers,
             timeout=self._timeout,
         ) as resp:
             # Do not log bodies or headers. Bodies contain private data, such as
@@ -243,8 +353,14 @@ class Skylight:
                 error_type = RateLimitError
             raise error_type(resp.status, message, errors=errors, url=url)
 
-    async def _get(self, path: str, **params: Any) -> Any:
-        return await self.request("GET", path, params=_params(**params))
+    async def _get(
+        self,
+        path: str,
+        *,
+        headers: Mapping[str, str] | None = None,
+        **params: Any,
+    ) -> Any:
+        return await self.request("GET", path, params=_params(**params), headers=headers)
 
     # ------------------------------------------------------------------- user
 
@@ -1297,24 +1413,39 @@ class Skylight:
     async def get_nudges(
         self, frame_id: str | int, after: date | str, before: date | str
     ) -> list[Nudge]:
-        """List nudges (reminders) in a date range.
+        """List nudges (Messages) in a date range.
 
         Args:
             frame_id: The frame to query.
-            after: First date to include.
-            before: End of the range: midnight UTC at the start of this date. The
-                range does not include this date, so pass the day *after* the
-                last day that you want.
+            after: First date/timestamp to include.
+            before: End of the range.
 
         If ``after`` or ``before`` is missing, the API returns
         ``422 After/Before is required``.
-
-        Note:
-            The API does not delete nudges after it delivers them. The result
-            contains past and future nudges.
         """
         return Nudge.from_document(
-            await self._get(f"{API_PREFIX}/frames/{frame_id}/nudges", after=after, before=before)
+            await self._get(
+                f"{API_PREFIX}/frames/{frame_id}/nudges",
+                headers=_NUDGE_HEADERS,
+                after=after,
+                before=before,
+            )
+        )
+
+    async def get_nudge_deliveries(
+        self, frame_id: str | int, after: date | str, before: date | str
+    ) -> list[NudgeDelivery]:
+        """List the nudge (Messages) delivery ledger in a date range.
+
+        Each entry records a message that actually rendered on a frame.
+        """
+        return NudgeDelivery.from_document(
+            await self._get(
+                f"{API_PREFIX}/frames/{frame_id}/nudge_deliveries",
+                headers=_NUDGE_HEADERS,
+                after=after,
+                before=before,
+            )
         )
 
     async def create_nudge(
@@ -1322,62 +1453,175 @@ class Skylight:
         frame_id: str | int,
         body: str,
         deliver_at: datetime | str,
-        category_ids: Sequence[str | int],
+        category_ids: Sequence[str | int] | None = None,
+        *,
+        all_profiles: bool | None = None,
+        all_devices: bool = True,
+        device_ids: Sequence[str | int] | None = None,
+        sender_category_id: str | int | None = None,
+        rrule: str | None = None,
+        recurring_until: date | str | None = None,
+        voice_kind: str = VoiceKind.KIRK,
         **fields: Any,
     ) -> Nudge:
-        """Create a nudge, which is a spoken reminder that the frame plays.
+        """Create a nudge (Message) that renders full-screen on a frame.
 
         Args:
             frame_id: The frame to create the nudge on.
-            body: The text to say. It must not be empty (``422 Body can't be
-                blank``).
-            deliver_at: When to play the nudge. It must not be empty
-                (``422 Deliver at can't be blank``). The API also accepts a time
-                in the past.
-            category_ids: Profiles that the nudge is for. If the list is empty,
-                the API returns ``422 Category ids is required``.
-            **fields: Any other nudge fields: ``recurring``, ``rrule``,
-                ``recurring_until``, ``voice_kind``, ``audio_url``.
-
-        Note:
-            The Skylight server creates the audio. At first, ``audio_url`` is
-            null. After about ten seconds, it contains the URL of an MP3 file.
-            The URL expires.
-
-            The default ``voice_kind`` is ``kirk_voice``. If the value is
-            unknown, the API returns a 500. No endpoint lists the valid voices.
-
-        Warning:
-            A calendar display does not play nudges. We sent two nudges to a real
-            ``15-CAL-2.0``, one for the current time and one for a later time.
-            The API created both nudges and their audio, but the display did not
-            play them. Probably only a Skylight Buddy can play nudges. A nudge
-            belongs to the frame, not to a device, so the API cannot reject it as
-            it rejects an alarm. If this method succeeds, the nudge exists, but
-            it is possible that nobody will hear it.
+            body: The text to display and optionally read aloud.
+            deliver_at: When to deliver the nudge. Must be timezone-aware
+                (naive timestamps are stored as UTC by the server and refused
+                locally).
+            category_ids: Family profile ids to address the message to. Sent as
+                integers on the wire. Omit when ``all_profiles=True``.
+            all_profiles: Whether to address everyone. Defaults to ``True`` when
+                ``category_ids`` is ``None`` and ``False`` otherwise.
+            all_devices: Whether to render on every device attached to the frame.
+            device_ids: Specific device ids to render on when
+                ``all_devices=False``. Sent as strings on the wire (numeric
+                device ids are silently dropped by Skylight).
+            sender_category_id: Optional "From" family profile id.
+            rrule: Optional RRULE string, for example ``"FREQ=DAILY"``.
+            recurring_until: Optional end date for a recurring nudge.
+            voice_kind: Read-aloud mode: ``"kirk_voice"``, ``"parent_voice"``,
+                or ``"silent"``. See :class:`~pyskylight.models.VoiceKind`.
+            **fields: Any other nudge fields, sent without changes.
         """
+        if not isinstance(body, str) or not body.strip():
+            raise ValueError("body must not be blank")
+        resolved_all_profiles = (
+            category_ids is None
+            if all_profiles is None
+            else _nudge_bool(all_profiles, "all_profiles")
+        )
+        resolved_all_devices = _nudge_bool(all_devices, "all_devices")
+
+        payload: dict[str, Any] = {
+            "body": body,
+            "all_profiles": resolved_all_profiles,
+            "all_devices": resolved_all_devices,
+            "sender_category_id": (
+                None
+                if sender_category_id is None
+                else _nudge_category_id(sender_category_id, "sender_category_id")
+            ),
+            "deliver_at": _nudge_deliver_at(deliver_at),
+            "rrule": _nudge_rrule(rrule),
+            "voice_kind": _nudge_voice_kind(voice_kind),
+            **fields,
+        }
+        if resolved_all_profiles:
+            if category_ids is not None:
+                raise ValueError("do not pass category_ids when all_profiles=True")
+        else:
+            if category_ids is None:
+                raise ValueError("category_ids is required when all_profiles=False")
+            recipients = _nudge_category_ids(category_ids)
+            if not recipients:
+                raise ValueError("category_ids must not be empty when all_profiles=False")
+            payload["category_ids"] = recipients
+
+        if resolved_all_devices:
+            if device_ids is not None:
+                raise ValueError("do not pass device_ids when all_devices=True")
+        else:
+            if device_ids is None:
+                raise ValueError("device_ids is required when all_devices=False")
+            screens = _nudge_device_ids(device_ids)
+            if not screens:
+                raise ValueError("device_ids must not be empty when all_devices=False")
+            payload["device_ids"] = screens
+
+        if recurring_until is not None:
+            payload["recurring_until"] = _fmt(recurring_until)
+
         return Nudge.one_from_document(
             await self.request(
                 "POST",
                 f"{API_PREFIX}/frames/{frame_id}/nudges",
-                json=_body(
-                    body=body,
-                    deliver_at=_fmt(deliver_at),
-                    category_ids=[str(c) for c in category_ids],
-                    **fields,
-                ),
+                json=payload,
+                headers=_NUDGE_HEADERS,
             )
         )
 
-    async def update_nudge(self, frame_id: str | int, nudge_id: str | int, **fields: Any) -> _JSON:
-        """Update a nudge."""
-        return await self.request(
-            "PATCH", f"{API_PREFIX}/frames/{frame_id}/nudges/{nudge_id}", json=fields
+    async def update_nudge(self, frame_id: str | int, nudge_id: str | int, **fields: Any) -> Nudge:
+        """Update a nudge. Explicit ``None`` values are sent (e.g. to clear ``rrule``)."""
+        payload = dict(fields)
+        if "body" in payload:
+            body_val = payload["body"]
+            if not isinstance(body_val, str) or not body_val.strip():
+                raise ValueError("body must not be blank")
+        if "deliver_at" in payload:
+            payload["deliver_at"] = _nudge_deliver_at(payload["deliver_at"])
+        if "all_profiles" in payload:
+            payload["all_profiles"] = _nudge_bool(payload["all_profiles"], "all_profiles")
+        if "all_devices" in payload:
+            payload["all_devices"] = _nudge_bool(payload["all_devices"], "all_devices")
+        if "category_ids" in payload:
+            if payload.get("all_profiles") is True:
+                raise ValueError("do not pass category_ids when all_profiles=True")
+            recipients = _nudge_category_ids(payload["category_ids"])
+            if not recipients:
+                raise ValueError("category_ids must not be empty")
+            payload["category_ids"] = recipients
+        if "device_ids" in payload:
+            if payload.get("all_devices") is True:
+                raise ValueError("do not pass device_ids when all_devices=True")
+            screens = _nudge_device_ids(payload["device_ids"])
+            if not screens:
+                raise ValueError("device_ids must not be empty")
+            payload["device_ids"] = screens
+        if "sender_category_id" in payload and payload["sender_category_id"] is not None:
+            payload["sender_category_id"] = _nudge_category_id(
+                payload["sender_category_id"], "sender_category_id"
+            )
+        if "rrule" in payload:
+            payload["rrule"] = _nudge_rrule(payload["rrule"])
+        if "voice_kind" in payload:
+            payload["voice_kind"] = _nudge_voice_kind(payload["voice_kind"])
+        if "recurring_until" in payload and payload["recurring_until"] is not None:
+            payload["recurring_until"] = _fmt(payload["recurring_until"])
+        return Nudge.one_from_document(
+            await self.request(
+                "PATCH",
+                f"{API_PREFIX}/frames/{frame_id}/nudges/{nudge_id}",
+                json=payload,
+                headers=_NUDGE_HEADERS,
+            )
         )
 
     async def delete_nudge(self, frame_id: str | int, nudge_id: str | int) -> None:
-        """Delete a nudge."""
-        await self.request("DELETE", f"{API_PREFIX}/frames/{frame_id}/nudges/{nudge_id}")
+        """Delete a nudge (and all future occurrences of a recurring series)."""
+        await self.request(
+            "DELETE",
+            f"{API_PREFIX}/frames/{frame_id}/nudges/{nudge_id}",
+            headers=_NUDGE_HEADERS,
+        )
+
+    async def get_nudge_notification_settings(self, frame_id: str | int) -> _JSON:
+        """Get notification settings for nudges (Messages).
+
+        Note:
+            Observed in Skylight Android 2.37.0; response schema not yet live-verified.
+        """
+        return await self._get(
+            f"{API_PREFIX}/frames/{frame_id}/nudge_notification_settings",
+            headers=_NUDGE_HEADERS,
+        )
+
+    async def update_nudge_notification_settings(self, frame_id: str | int, **fields: Any) -> _JSON:
+        """Update notification settings for nudges (Messages).
+
+        Note:
+            Observed in Skylight Android 2.37.0; ``PATCH`` verb matches
+            ``task_notification_settings`` and is not yet live-verified.
+        """
+        return await self.request(
+            "PATCH",
+            f"{API_PREFIX}/frames/{frame_id}/nudge_notification_settings",
+            json=fields,
+            headers=_NUDGE_HEADERS,
+        )
 
     # ------------------------------------------------------ photos & messages
 

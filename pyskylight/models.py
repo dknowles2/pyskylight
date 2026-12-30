@@ -31,6 +31,7 @@ __all__ = [
     "Message",
     "NightlightColor",
     "Nudge",
+    "NudgeDelivery",
     "Recipe",
     "Reward",
     "RewardPoint",
@@ -39,6 +40,7 @@ __all__ = [
     "TaskBoxItem",
     "Token",
     "User",
+    "VoiceKind",
 ]
 
 
@@ -91,6 +93,20 @@ class ApplyTo:
     THIS = "this"
     THIS_AND_FUTURE = "this_and_future"
     ALL = "all"
+
+
+class VoiceKind:
+    """Read-aloud modes that the nudges (Messages) API accepts.
+
+    ``silent`` shows the message on screen without audio. ``None`` or any other
+    value returns HTTP 500 from Skylight.
+    """
+
+    KIRK = "kirk_voice"
+    PARENT = "parent_voice"
+    SILENT = "silent"
+
+    ALL = (KIRK, PARENT, SILENT)
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -534,16 +550,39 @@ class RewardPoint:
 
 @dataclass(frozen=True, kw_only=True)
 class Nudge(ApiObject):
-    """A nudge: a spoken reminder that the frame plays at a set time."""
+    """A nudge (Message): text rendered full-screen on a frame, optionally read aloud."""
 
     nudge_id: int | None = field(default=None, metadata=alias("id"))
     body: str | None = None
     deliver_at: datetime | None = None
     recurring: bool | None = None
     recurring_until: datetime | None = None
-    rrule: list[str] = field(default_factory=list)
+    rrule: str | None = None
     voice_kind: str | None = None
     audio_url: str | None = None
+    all_profiles: bool | None = None
+    all_devices: bool | None = None
+    category_ids: list[str] = field(default_factory=list, metadata=relationships("categories"))
+    device_ids: list[str] = field(default_factory=list, metadata=relationships("devices"))
+    sender_category_id: str | None = field(default=None, metadata=relationship("sender_category"))
+
+
+@dataclass(frozen=True, kw_only=True)
+class NudgeDelivery(ApiObject):
+    """A record in the nudge delivery ledger showing what rendered on a frame."""
+
+    nudge_id: str | None = None
+    body: str | None = None
+    deliver_at: datetime | None = None
+    voice_kind: str | None = None
+    sender_category_id: int | None = None
+    recipient_category_ids: list[int] = field(default_factory=list)
+    target_device_ids: list[int] = field(default_factory=list)
+    all_profiles: bool | None = None
+    all_devices: bool | None = None
+    audio_url: str | None = None
+    device_id: int | None = None
+    reaction: str | None = None
 
 
 @dataclass(frozen=True, kw_only=True)

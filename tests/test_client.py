@@ -121,14 +121,220 @@ async def test_create_chores_uses_plural_category_ids(client, api):
 
 
 async def test_create_nudge_requires_body_and_deliver_at(client, api):
-    api.queue({"data": {"type": "nudge", "id": "9760", "attributes": {"body": "Brush teeth"}}})
-    nudge = await client.create_nudge(FRAME, "Brush teeth", "2026-08-08T09:00:00", [77])
+    api.queue(
+        {
+            "data": {
+                "type": "nudge",
+                "id": "9760",
+                "attributes": {
+                    "body": "Brush teeth",
+                    "all_profiles": False,
+                    "all_devices": True,
+                    "voice_kind": "kirk_voice",
+                },
+                "relationships": {
+                    "categories": {"data": [{"type": "category", "id": "77"}]},
+                    "devices": {"data": [{"type": "device", "id": "42"}]},
+                    "sender_category": {"data": None},
+                },
+            }
+        }
+    )
+    nudge = await client.create_nudge(FRAME, "Brush teeth", "2026-08-08T09:00:00-05:00", [77])
     assert nudge.body == "Brush teeth"
+    assert nudge.category_ids == ["77"]
+    assert nudge.device_ids == ["42"]
+    assert nudge.sender_category_id is None
+    assert api.last.headers["Skylight-Api-Version"] == "2026-12-14"
+    assert api.last.headers["Origin"] == "https://ourskylight.com"
+    assert api.last.headers["Referer"] == "https://ourskylight.com/"
     assert api.last.body == {
         "body": "Brush teeth",
-        "deliver_at": "2026-08-08T09:00:00",
-        "category_ids": ["77"],
+        "all_profiles": False,
+        "all_devices": True,
+        "sender_category_id": None,
+        "deliver_at": "2026-08-08T09:00:00-05:00",
+        "rrule": None,
+        "voice_kind": "kirk_voice",
+        "category_ids": [77],
     }
+
+
+async def test_create_nudge_targeted_and_broadcast_and_update_and_deliveries(client, api):
+    # Broadcast to all profiles and all devices
+    api.queue({"data": {"type": "nudge", "id": "1", "attributes": {"body": "Dinner"}}})
+    await client.create_nudge(
+        FRAME,
+        "Dinner",
+        datetime(2026, 8, 8, 18, 0, tzinfo=UTC),
+        voice_kind="silent",
+    )
+    assert api.last.body == {
+        "body": "Dinner",
+        "all_profiles": True,
+        "all_devices": True,
+        "sender_category_id": None,
+        "deliver_at": "2026-08-08T18:00:00+00:00",
+        "rrule": None,
+        "voice_kind": "silent",
+    }
+
+    # Specific profile + specific device + repeat + sender
+    api.queue({"data": {"type": "nudge", "id": "2", "attributes": {"body": "Bedtime"}}})
+    await client.create_nudge(
+        FRAME,
+        "Bedtime",
+        "2026-08-08T19:30:00-05:00",
+        ["77"],
+        all_devices=False,
+        device_ids=[42],
+        sender_category_id="99",
+        rrule="FREQ=DAILY",
+        recurring_until="2026-09-01",
+    )
+    assert api.last.body == {
+        "body": "Bedtime",
+        "all_profiles": False,
+        "all_devices": False,
+        "sender_category_id": 99,
+        "deliver_at": "2026-08-08T19:30:00-05:00",
+        "rrule": "FREQ=DAILY",
+        "recurring_until": "2026-09-01",
+        "voice_kind": "kirk_voice",
+        "category_ids": [77],
+        "device_ids": ["42"],
+    }
+
+    # PATCH update preserves explicit None and validates fields
+    api.queue(
+        {"data": {"type": "nudge", "id": "2", "attributes": {"body": "Bedtime", "rrule": None}}}
+    )
+    updated = await client.update_nudge(
+        FRAME,
+        "2",
+        deliver_at="2026-08-08T20:00:00Z",
+        all_profiles=False,
+        all_devices=False,
+        category_ids=["77"],
+        device_ids=[42],
+        sender_category_id="99",
+        voice_kind="parent_voice",
+        rrule=None,
+        recurring_until="2026-10-01",
+    )
+    assert updated.id == "2"
+    assert api.last.method == "PATCH"
+    assert api.last.headers["Skylight-Api-Version"] == "2026-12-14"
+    assert api.last.body["rrule"] is None
+    assert api.last.body["category_ids"] == [77]
+    assert api.last.body["device_ids"] == ["42"]
+    assert api.last.body["sender_category_id"] == 99
+
+    # Delivery ledger
+    api.queue(
+        {
+            "data": [
+                {
+                    "type": "nudge_delivery",
+                    "id": "500",
+                    "attributes": {
+                        "nudge_id": 2,
+                        "body": "Bedtime",
+                        "deliver_at": "2026-08-08T20:00:00Z",
+                        "voice_kind": "parent_voice",
+                        "recipient_category_ids": [77],
+                        "target_device_ids": [42],
+                        "all_profiles": False,
+                        "all_devices": False,
+                    },
+                }
+            ]
+        }
+    )
+    deliveries = await client.get_nudge_deliveries(
+        FRAME, "2026-08-08T00:00:00Z", "2026-08-09T00:00:00Z"
+    )
+    assert len(deliveries) == 1
+    assert deliveries[0].nudge_id == "2"
+    assert deliveries[0].target_device_ids == [42]
+    assert api.last.headers["Skylight-Api-Version"] == "2026-12-14"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"body": "   "}, "body must not be blank"),
+        ({"deliver_at": "2026-08-08T09:00:00"}, "timezone offset"),
+        ({"deliver_at": datetime(2026, 8, 8, 9, 0)}, "timezone-aware"),
+        ({"deliver_at": "not-a-date"}, "not a valid ISO 8601"),
+        ({"deliver_at": ""}, "offset-aware ISO 8601"),
+        ({"all_profiles": True, "category_ids": [77]}, "all_profiles=True"),
+        ({"all_profiles": True, "category_ids": []}, "all_profiles=True"),
+        ({"all_profiles": False, "category_ids": None}, "category_ids is required"),
+        ({"all_profiles": False, "category_ids": []}, "must not be empty"),
+        ({"all_profiles": False, "category_ids": "77"}, "sequence of positive integer"),
+        ({"all_profiles": False, "category_ids": bytearray(b"12")}, "sequence of positive integer"),
+        ({"all_profiles": False, "category_ids": [True]}, "positive integer category id"),
+        ({"all_profiles": False, "category_ids": [0]}, "positive integer category id"),
+        ({"all_profiles": False, "category_ids": [-1]}, "positive integer category id"),
+        ({"all_profiles": False, "category_ids": ["abc"]}, "positive integer category id"),
+        ({"all_profiles": False, "category_ids": ["٣"]}, "positive integer category id"),
+        ({"all_devices": True, "device_ids": ["42"]}, "all_devices=True"),
+        ({"all_devices": True, "device_ids": []}, "all_devices=True"),
+        ({"all_devices": False, "device_ids": None}, "device_ids is required"),
+        ({"all_devices": False, "device_ids": []}, "must not be empty"),
+        ({"all_devices": False, "device_ids": "42"}, "sequence of device ids"),
+        ({"all_devices": False, "device_ids": bytearray(b"42")}, "sequence of device ids"),
+        ({"all_devices": False, "device_ids": [True]}, "string or int"),
+        ({"all_devices": False, "device_ids": [3.14]}, "string or int"),
+        ({"all_devices": False, "device_ids": [0]}, "must be positive"),
+        ({"all_devices": False, "device_ids": ["  "]}, "must not be blank"),
+        ({"rrule": ["FREQ=DAILY"]}, "rrule must be a string or None"),
+        ({"voice_kind": "unknown"}, "voice_kind must be one of"),
+        ({"voice_kind": None}, "voice_kind must be one of"),
+        ({"all_profiles": "yes"}, "all_profiles must be a bool"),
+    ],
+)
+async def test_create_nudge_rejects_invalid_wire_shapes(client, kwargs, match):
+    params = {
+        "frame_id": FRAME,
+        "body": "Hello",
+        "deliver_at": "2026-08-08T09:00:00Z",
+        **kwargs,
+    }
+    with pytest.raises(ValueError, match=match):
+        await client.create_nudge(**params)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"body": ""}, "body must not be blank"),
+        ({"body": None}, "body must not be blank"),
+        ({"all_profiles": True, "category_ids": [77]}, "all_profiles=True"),
+        ({"all_profiles": True, "category_ids": []}, "all_profiles=True"),
+        ({"category_ids": []}, "must not be empty"),
+        ({"all_devices": True, "device_ids": ["42"]}, "all_devices=True"),
+        ({"all_devices": True, "device_ids": []}, "all_devices=True"),
+        ({"device_ids": []}, "must not be empty"),
+        ({"rrule": ["FREQ=DAILY"]}, "rrule must be a string or None"),
+        ({"voice_kind": None}, "voice_kind must be one of"),
+    ],
+)
+async def test_update_nudge_rejects_invalid_wire_shapes(client, kwargs, match):
+    with pytest.raises(ValueError, match=match):
+        await client.update_nudge(FRAME, "2", **kwargs)
+
+
+async def test_request_merges_mixed_case_headers(client, api):
+    api.queue({"data": []})
+    await client.request(
+        "GET",
+        "/api/colors",
+        headers={"user-agent": "A", "User-Agent": "B", "X-Foo": "1", "x-foo": "2"},
+    )
+    assert api.last.headers["User-Agent"] == "B"
+    assert api.last.headers["x-foo"] == "2"
 
 
 async def test_create_album_uses_title(client, api):

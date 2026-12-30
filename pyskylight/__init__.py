@@ -62,6 +62,7 @@ from .models import (
     ListKind,
     NightlightColor,
     Nudge,
+    NudgeDelivery,
     Reward,
     RewardPoint,
     SkylightList,
@@ -69,6 +70,7 @@ from .models import (
     TaskBoxItem,
     Token,
     User,
+    VoiceKind,
 )
 
 __version__ = version("pyskylight")
@@ -98,6 +100,7 @@ __all__ = [
     "NotAuthorizedError",
     "NotFoundError",
     "Nudge",
+    "NudgeDelivery",
     "PasswordAuth",
     "RateLimitError",
     "Reward",
@@ -113,6 +116,7 @@ __all__ = [
     "TokenAuth",
     "User",
     "VerificationRequiredError",
+    "VoiceKind",
     "__version__",
     "authorize_url",
     "exchange_authorization_code",
