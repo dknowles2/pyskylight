@@ -747,3 +747,145 @@ async def test_a_failing_request_is_logged_with_its_status(client, api, caplog):
 
     assert err.value.url.endswith(f"/api/frames/{FRAME}/categories")
     assert any("-> 500" in record.getMessage() for record in caplog.records)
+
+
+async def test_device_sleep_and_buddy_controls(client, api):
+    api.queue({"success": True})
+    assert await client.set_device_sleeping(FRAME, 9, True) == {"success": True}
+    assert api.last.method == "POST"
+    assert api.last.path == f"/api/frames/{FRAME}/devices/9/start_sleep"
+
+    api.queue({"success": True})
+    assert await client.set_device_sleeping(FRAME, 9, False) == {"success": True}
+    assert api.last.method == "POST"
+    assert api.last.path == f"/api/frames/{FRAME}/devices/9/end_sleep"
+
+    api.queue({"data": {"id": "9", "attributes": {"foo": "bar"}}})
+    await client.get_device_config(FRAME, 9)
+    assert api.last.path == f"/api/frames/{FRAME}/devices/9/device_config"
+
+    api.queue({"data": {"id": "9", "attributes": {"foo": "baz"}}})
+    await client.update_device_config(FRAME, 9, foo="baz")
+    assert api.last.method == "PATCH"
+    assert api.last.path == f"/api/frames/{FRAME}/devices/9/device_config"
+    assert api.last.body == {"foo": "baz"}
+
+    api.queue({"data": []})
+    await client.get_sleep_schedule_blocks(FRAME, 9)
+    assert api.last.path == f"/api/frames/{FRAME}/devices/9/sleep_schedule_blocks"
+
+    api.queue({"data": {"id": "1"}})
+    await client.create_sleep_schedule_block(FRAME, 9, wake_time="07:00")
+    assert api.last.method == "POST"
+    assert api.last.body == {"wake_time": "07:00"}
+
+    api.queue({"data": {"id": "1"}})
+    await client.update_sleep_schedule_block(FRAME, 9, 1, wake_time="07:30")
+    assert api.last.method == "PATCH"
+    assert api.last.path == f"/api/frames/{FRAME}/devices/9/sleep_schedule_blocks/1"
+    assert api.last.body == {"wake_time": "07:30"}
+
+    api.queue(None, status=204)
+    await client.delete_sleep_schedule_block(FRAME, 9, 1)
+    assert api.last.method == "DELETE"
+    assert api.last.path == f"/api/frames/{FRAME}/devices/9/sleep_schedule_blocks/1"
+
+
+async def test_meals_crud_and_sittings(client, api):
+    from datetime import date
+
+    api.queue(
+        {
+            "data": {
+                "type": "meal_category",
+                "id": "3",
+                "attributes": {"label": "Dinner", "emoji_icon": "🍝", "enabled": False},
+            }
+        }
+    )
+    cat = await client.update_meal_category(FRAME, 3, enabled=False)
+    assert cat.emoji_icon == "🍝"
+    assert cat.enabled is False
+    assert api.last.method == "PATCH"
+    assert api.last.path == f"/api/frames/{FRAME}/meals/categories/3"
+    assert api.last.body == {"enabled": False}
+
+    api.queue({"data": {"type": "meal_recipe", "id": "55", "attributes": {"summary": "Soup"}}})
+    recipe = await client.get_meal_recipe(FRAME, 55)
+    assert recipe.summary == "Soup"
+    assert api.last.path == f"/api/frames/{FRAME}/meals/recipes/55"
+
+    api.queue(
+        {"data": {"type": "meal_recipe", "id": "55", "attributes": {"summary": "Lemon Soup"}}}
+    )
+    updated = await client.update_meal_recipe(FRAME, 55, summary="Lemon Soup", meal_category_id=3)
+    assert updated.summary == "Lemon Soup"
+    assert api.last.method == "PATCH"
+    assert api.last.path == f"/api/frames/{FRAME}/meals/recipes/55"
+    assert api.last.body == {"summary": "Lemon Soup", "meal_category_id": "3"}
+
+    api.queue({"data": {"id": "55"}})
+    await client.add_recipe_to_grocery_list(FRAME, 55)
+    assert api.last.body == {}
+
+    api.queue(None, status=204)
+    await client.delete_meal_recipe(FRAME, 55)
+    assert api.last.method == "DELETE"
+    assert api.last.path == f"/api/frames/{FRAME}/meals/recipes/55"
+
+    # Also verifies attributes fallback when relationships are omitted
+    api.queue(
+        {
+            "data": [
+                {
+                    "type": "meal_sitting",
+                    "id": "88",
+                    "attributes": {
+                        "summary": "Lemon Soup",
+                        "meal_category_id": 3,
+                        "meal_recipe_id": 55,
+                    },
+                }
+            ]
+        }
+    )
+    sittings = await client.create_meal_sitting(
+        FRAME, datetime(2027, 1, 8, 12, 30, tzinfo=UTC), 3, 55
+    )
+    assert len(sittings) == 1
+    assert sittings[0].id == "88"
+    assert sittings[0].meal_category_id == "3"
+    assert sittings[0].meal_recipe_id == "55"
+    assert api.last.body == {
+        "date": "2027-01-08",
+        "meal_category_id": "3",
+        "meal_recipe_id": "55",
+    }
+
+    with pytest.raises(ValueError, match="sitting_date"):
+        await client.create_meal_sitting(FRAME, "2027-01-08", 3, 55, date="2027-01-09")
+
+    # Default date in PUT body + datetime formatting in path
+    api.queue({"data": [{"type": "meal_sitting", "id": "88"}]})
+    await client.update_meal_sitting(
+        FRAME, 88, datetime(2027, 1, 8, 12, 0, tzinfo=UTC), meal_category_id=3, meal_recipe_id=56
+    )
+    assert api.last.method == "PUT"
+    assert api.last.path == f"/api/frames/{FRAME}/meals/sittings/88/instances/2027-01-08"
+    assert api.last.body == {"date": "2027-01-08", "meal_category_id": "3", "meal_recipe_id": "56"}
+
+    # Moving a sitting to a new date formats date object cleanly
+    api.queue({"data": [{"type": "meal_sitting", "id": "88"}]})
+    await client.update_meal_sitting(
+        FRAME, 88, date(2027, 1, 8), date=date(2027, 1, 9), meal_category_id=3, meal_recipe_id=56
+    )
+    assert api.last.body == {"date": "2027-01-09", "meal_category_id": "3", "meal_recipe_id": "56"}
+
+    api.queue(None, status=204)
+    await client.delete_meal_sitting(FRAME, 88, datetime(2027, 1, 8, 12, 0, tzinfo=UTC))
+    assert api.last.method == "DELETE"
+    assert api.last.path == f"/api/frames/{FRAME}/meals/sittings/88/instances/2027-01-08"
+
+    api.queue({"data": []})
+    await client.get_meal_sittings(FRAME, "2027-01-01", "2027-01-07")
+    assert api.last.query["include"] == "meal_category,meal_recipe"

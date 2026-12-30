@@ -49,6 +49,13 @@ VERB_EXCEPTIONS = {
     "set_push_notifications": "PATCH",  # PATCH /user/push_toggler
     "set_marketing_emails": "PATCH",  # PATCH /user/klaviyo_toggler
     "notify_media_upload": "POST",  # POST /messages/uploads
+    "update_meal_category": "PATCH",
+    "update_meal_recipe": "PATCH",
+    "update_device_config": "PATCH",
+    "update_sleep_schedule_block": "PATCH",
+    "start_device_sleep": "POST",
+    "end_device_sleep": "POST",
+    "set_device_sleeping": "POST",
 }
 
 EXPECTED_METHOD = {
