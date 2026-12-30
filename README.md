@@ -1,13 +1,15 @@
 # pyskylight
 
 An async Python client for the [Skylight](https://www.skylight.com/) API. It
-supports calendars, chores, lists, rewards, and frames.
+supports calendars, chores, lists, meals, nudges, photos, rewards, and frames.
 
 > **Unofficial.** Skylight does not endorse this project and has no connection to it.
 > We learned how the API works by watching the traffic of the Skylight app. The API can
 > change without notice. Use this library only with accounts you own.
 
 ## Install
+
+Requires Python 3.12 or later.
 
 ```bash
 uv add pyskylight
@@ -53,40 +55,23 @@ async with aiohttp.ClientSession() as session:
 
 ## Authentication
 
-Skylight uses the OAuth 2.0 authorization code flow with PKCE. The user types an email and
-password into a login form on a web page. `PasswordAuth` does all of these steps for you,
-without a browser. It also gets a new access token before the old one expires:
+Choose the auth class that matches how your app signs in:
 
-1. `GET /oauth/authorize` redirects to `/auth/session/new`. This page contains a CSRF token
-   in `<meta name="csrf-token">` and sets a `skylightcloud_session` cookie.
-2. `POST /auth/session` sends `authenticity_token`, `email`, and `password`.
-3. A second `GET /oauth/authorize`, now logged in, redirects to
-   `https://ourskylight.com/welcome?code=...&state=...`.
-4. `POST /oauth/token` sends the code and the PKCE `code_verifier`. It returns an access
-   token and a refresh token.
+| Class | Use when | Refreshes tokens |
+|---|---|---|
+| `SkylightAuth` | You sign in with email and password, handle emailed codes, and save tokens between runs | Yes (`on_token`) |
+| `RefreshTokenAuth` | You already have a saved `Token` (or refresh token) and do not store a password | Yes (`on_token`) |
+| `PasswordAuth` | You want a simple email/password login and your account does not ask for an emailed code | Yes |
+| `TokenAuth` | You only have a short-lived access token | No |
 
-pyskylight does not follow the last redirect. It reads the authorization code from the
-`Location` header. It keeps the login cookie in a separate cookie jar, so your own session
-never receives it.
+`SkylightAuth`, `RefreshTokenAuth`, and `PasswordAuth` refresh tokens before they expire,
+deduplicate concurrent refreshes on 401/403, and support `await auth.revoke()` to sign out.
 
-If you already have a token, you can skip the login:
-
-```python
-from pyskylight import Skylight, TokenAuth
-
-skylight = Skylight(TokenAuth("<access token>"))
-```
-
-`TokenAuth` cannot get a new token. If the API rejects the token, `TokenAuth` raises
-`AuthenticationError`.
-
-To sign out, call `await auth.revoke()`.
-
-### Emailed codes
+### Emailed codes (`SkylightAuth`)
 
 Since November 2026 Skylight can follow a correct password with a six-digit code emailed to
-the account. `PasswordAuth` stops there; `SkylightAuth` finishes the sign-in, and keeps the
-token so it rarely has to:
+the account. `PasswordAuth` stops there; `SkylightAuth` finishes the sign-in and saves each
+new token so it rarely has to ask again:
 
 ```python
 from pyskylight import LoginChallenge, Skylight, SkylightAuth
@@ -113,11 +98,66 @@ time to call `start_login()` again.
 
 A wrong code raises `InvalidVerificationCodeError` and can be retried on the same challenge.
 `ChallengeExpiredError` means Skylight ended the sign-in. `TermsAcceptanceRequiredError` means
-it wants its updated terms accepted in a browser first. All of them are `AuthenticationError`s.
+it wants its updated terms accepted in a browser first. All of them are subclasses of
+`AuthenticationError`.
+
+### Saved tokens (`RefreshTokenAuth`)
+
+If you obtain a `Token` once (for example, through a browser sign-in) and do not want to store
+a password, use `RefreshTokenAuth`:
+
+```python
+from pyskylight import RefreshTokenAuth, Skylight
+
+auth = RefreshTokenAuth(
+    token=stored_token,  # or pass access_token=... and refresh_token=...
+    device_fingerprint=device_id,
+    on_token=store_token,
+)
+skylight = Skylight(auth)
+```
+
+`RefreshTokenAuth` refreshes the token automatically, and raises `AuthenticationError` if the
+refresh token is missing or rejected. For browser-based OAuth PKCE sign-in, pyskylight also
+exports `pkce_pair`, `authorize_url`, `extract_code`, `exchange_authorization_code`, and
+`exchange_refresh_token`.
+
+### Headless login (`PasswordAuth`) and static tokens (`TokenAuth`)
+
+Skylight uses the OAuth 2.0 authorization code flow with PKCE. The user types an email and
+password into a login form on a web page. `PasswordAuth` does all of these steps for you,
+without a browser:
+
+1. `GET /oauth/authorize` redirects to `/auth/session/new`. This page contains a CSRF token
+   in `<meta name="csrf-token">` and sets a `skylightcloud_session` cookie.
+2. `POST /auth/session` sends `authenticity_token`, `email`, and `password`.
+3. A second `GET /oauth/authorize`, now logged in, redirects to
+   `https://ourskylight.com/welcome?code=...&state=...`.
+4. `POST /oauth/token` sends the code and the PKCE `code_verifier`. It returns an access
+   token and a refresh token.
+
+pyskylight does not follow the last redirect. It reads the authorization code from the
+`Location` header. It keeps the login cookie in a separate cookie jar, so your own session
+never receives it.
+
+If you only have an access token, you can skip the login with `TokenAuth`:
+
+```python
+from pyskylight import Skylight, TokenAuth
+
+skylight = Skylight(TokenAuth("<access token>"))
+```
+
+`TokenAuth` cannot get a new token. If the API rejects the token, `TokenAuth` raises
+`AuthenticationError`.
 
 ## Common operations
 
 ```python
+from datetime import UTC, datetime
+
+from pyskylight import ApplyTo, VoiceKind
+
 # Family profiles ("categories" in the API)
 categories = await skylight.get_categories(frame_id)
 
@@ -131,7 +171,9 @@ chore = await skylight.create_chore(
     recurring=True,
     recurrence_set="RRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO;WKST=SU",
 )
-await skylight.complete_chore(frame_id, chore.chore_id, instance_date="2025-09-01")
+await skylight.complete_chore(
+    frame_id, chore.chore_id, instance_date="2025-09-01", instance_time="10:00"
+)
 await skylight.delete_chore(frame_id, chore.chore_id, apply_to=ApplyTo.ALL)  # recurring only
 
 # Lists
@@ -142,6 +184,25 @@ await skylight.create_list_item(frame_id, grocery.id, "Milk")
 events = await skylight.get_calendar_events(
     frame_id, date_min="2025-09-01", date_max="2025-09-30", timezone="America/Los_Angeles"
 )
+
+# Meals
+meal_categories = await skylight.get_meal_categories(frame_id)
+recipe = await skylight.create_meal_recipe(frame_id, "Tacos", meal_categories[2].id)
+await skylight.create_meal_sitting(frame_id, "2025-09-02", meal_categories[2].id, recipe.id)
+
+# Nudges (Messages)
+await skylight.create_nudge(
+    frame_id,
+    "Time for bed",
+    datetime(2025, 9, 1, 20, 0, tzinfo=UTC),  # must be timezone-aware
+    voice_kind=VoiceKind.SILENT,
+)
+
+# Photos and media uploads
+async for photo in skylight.iter_messages(frame_id, max_pages=2):
+    print(photo.caption, photo.asset_url)
+
+await skylight.upload_media([frame_id], photo_bytes, "jpg", "image/jpeg", caption="Beach day")
 ```
 
 The API returns a recurring chore once for each date on which it occurs. `Chore.id`
@@ -161,17 +222,23 @@ frames = await skylight.get_calendar_frames()  # returns a list, although the pa
 
 Some endpoints reject a request if a parameter is missing, even if the parameter looks
 optional. pyskylight makes these parameters required: `get_countdowns(frame_id, timezone)`,
-`get_nudges(frame_id, after, before)`, `get_meal_sittings(frame_id, date_min, date_max)`.
+`get_nudges(frame_id, after, before)`, `get_nudge_deliveries(frame_id, after, before)`, and
+`get_meal_sittings(frame_id, date_min, date_max)`.
 
 Display settings belong to the device, not to the frame. `update_frame()` accepts them but
-changes nothing, and it does not report an error. Use `update_device()` instead.
+changes nothing, and it does not report an error. Use `update_device()` instead. For Skylight
+Buddy devices, use `start_device_sleep()`, `end_device_sleep()`, or `set_device_sleeping()`
+to control sleep mode.
 
 Requests that write data send simple JSON objects, not JSON:API documents. The published
 spec does not mention some of the rules for these requests:
 
 - The status of a completed chore is `"complete"`, not `"completed"`.
 - You must not send `apply_to` for a one-time chore.
-- `move_chore` takes the id of the chore before or after the new position, not an index.
+- `complete_chore()` requires `instance_time` for timed chores, and `category_id` for
+  up-for-grabs chores.
+- `move_chore()` takes the id of the chore before or after the new position, not an index.
+- `create_nudge()` requires a timezone-aware `deliver_at` timestamp.
 
 We tested all of this on a real frame. See [docs/api-notes.md](docs/api-notes.md) for the
 details.
@@ -187,20 +254,25 @@ chore.attributes["a_field_pyskylight_does_not_know_about"]
 
 These models have typed fields, which we checked against real responses: `Frame`,
 `Category`, `Chore`, `TaskBoxItem`, `SkylightList`, `ListItem`, `Device`, `CalendarEvent`,
-`SourceCalendar`, `Reward`, `RewardPoint`, `Nudge`, `Message` (photos), `Recipe`,
-`MealCategory`, `User`.
+`SourceCalendar`, `Reward`, `RewardPoint`, `Nudge`, `NudgeDelivery`, `Message` (photos),
+`MessagePage`, `Recipe`, `MealCategory`, `MealSitting`, `User`.
 
 `Alarm` has only an id and `.attributes`, because only a Skylight Buddy has alarms and
 we did not have one to test.
 
-Some endpoints have no model yet, such as planned meals (`get_meal_sittings`), albums, Plus,
-and activities. For these, pyskylight returns the decoded JSON without changes.
+Some endpoints return decoded JSON without a model, such as `get_meal_sittings()`, albums,
+Plus, and activities.
 
 If pyskylight has no method for an endpoint, you can call the endpoint directly:
 
 ```python
 data = await skylight.request("GET", f"/api/frames/{frame_id}/month_in_review")
 ```
+
+`request()` requires a safe `/api/...` path (it raises `ValueError` otherwise). Pass
+`cacheable=True` on a `GET` to enable `If-None-Match` ETag caching. pyskylight enables this
+automatically on `get_frames()`, `get_frame()`, `get_devices()`, `get_categories()`,
+`get_source_calendars()`, `get_avatars()`, and `get_colors()`.
 
 ## Errors
 
@@ -210,10 +282,12 @@ data = await skylight.request("GET", f"/api/frames/{frame_id}/month_in_review")
 | `NotAuthorizedError` | HTTP 401/403, after one attempt to get a new token |
 | `NotFoundError` | HTTP 404 |
 | `RateLimitError` | HTTP 429 |
-| `ApiError` | Any other unsuccessful status |
+| `ApiError` | Any other unsuccessful status, or a non-JSON 2xx response |
+| `SkylightError` | Base class for all errors; also raised on network transport or timeout errors |
 
-All of these are subclasses of `SkylightError`. For `304 Not Modified` and `204 No Content`,
-methods return `None`, or an empty list if the method normally returns a list.
+On `304 Not Modified`, cached `GET` methods replay the cached response body. For an uncached
+`304` or `204 No Content`, methods return `None`, or an empty list if the method normally
+returns a list.
 
 ## Logging
 
