@@ -184,7 +184,7 @@ class Skylight:
         if result is not _RETRY:
             return result
         # The API rejected the token. Get a new token and try one more time.
-        token = await self._auth.refresh()
+        token = await self._auth.refresh_if_stale(token)
         result = await self._send(method, path, token, params, json, allow_retry=False)
         return None if result is _RETRY else result
 
