@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import logging
 import re
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from datetime import date, datetime
 from types import TracebackType
@@ -20,6 +22,7 @@ from .const import (
     BASE_URL,
     DEFAULT_TIMEOUT,
     NUDGE_API_VERSION,
+    UPLOAD_TIMEOUT,
     USER_AGENT,
     WEB_ORIGIN,
     WEB_REFERER,
@@ -55,6 +58,7 @@ from .models import (
     User,
     VoiceKind,
 )
+from .upload import build_s3_put_url, sigv4_sign
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -64,6 +68,7 @@ __all__ = ["Skylight"]
 _JSON = Any
 
 _INT_ID_RE = re.compile(r"[1-9][0-9]*")
+_EXT_RE = re.compile(r"^[a-z0-9]{1,10}$")
 
 #: Headers that gate delivery on Messages (nudges) routes.
 _NUDGE_HEADERS: Mapping[str, str] = {
@@ -146,6 +151,41 @@ def _nudge_rrule(value: Any) -> str | None:
     if value is not None and not isinstance(value, str):
         raise ValueError(f"rrule must be a string or None, got {value!r}")
     return value
+
+
+def _validate_frame_ids(frame_ids: Any) -> list[str]:
+    """Validate and normalize a non-empty sequence of frame ids to strings."""
+    if isinstance(frame_ids, (str, bytes, bytearray, memoryview)) or not isinstance(
+        frame_ids, Sequence
+    ):
+        raise ValueError("frame_ids must be a sequence of frame ids")
+    out: list[str] = []
+    for item in frame_ids:
+        if not isinstance(item, (str, int)) or isinstance(item, bool):
+            raise ValueError(f"frame_ids entry must be a string or int, got {item!r}")
+        if isinstance(item, int) and item <= 0:
+            raise ValueError(f"frame_ids integer entry must be positive, got {item!r}")
+        text = str(item).strip()
+        if not text:
+            raise ValueError("frame_ids entries must not be blank")
+        out.append(text)
+    if not out:
+        raise ValueError("frame_ids must be a non-empty sequence of frame ids")
+    return out
+
+
+def _normalize_etag(etag: Any) -> str:
+    """Validate an S3 strong ETag and return the bare unquoted token."""
+    if not isinstance(etag, str):
+        raise ValueError(f"etag must be a string, got {etag!r}")
+    trimmed = etag.strip()
+    if trimmed.startswith(("W/", "w/")):
+        raise ValueError(f"weak ETag is not supported: {etag!r}")
+    if len(trimmed) >= 2 and trimmed[0] == '"' and trimmed[-1] == '"':
+        trimmed = trimmed[1:-1].strip()
+    if not trimmed or '"' in trimmed or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in trimmed):
+        raise ValueError(f"invalid ETag value: {etag!r}")
+    return trimmed
 
 
 def _fmt(value: Any) -> str:
@@ -1678,6 +1718,146 @@ class Skylight:
     async def delete_album(self, frame_id: str | int, album_id: str | int) -> None:
         """Delete an album."""
         await self.request("DELETE", f"{API_PREFIX}/frames/{frame_id}/albums/{album_id}")
+
+    async def get_cloud_upload_credentials(self) -> _JSON:
+        """Fetch short-lived AWS S3 credentials for uploading photos or videos."""
+        return await self._get(f"{API_PREFIX}/messages/cloud_upload_credentials")
+
+    async def notify_media_upload(
+        self,
+        frame_ids: Sequence[str | int],
+        bucket: str,
+        key: str,
+        etag: str,
+        ext: str,
+        *,
+        caption: str = "",
+    ) -> _JSON:
+        """Register a completed S3 upload with Skylight.
+
+        Args:
+            frame_ids: Frames to deliver the uploaded photo or video to.
+            bucket: S3 bucket name returned by :meth:`get_cloud_upload_credentials`.
+            key: S3 object key that was uploaded.
+            etag: ETag returned by S3 (quoted or unquoted).
+            ext: Lowercase file extension, for example ``"jpg"`` or ``"mp4"``.
+            caption: Optional photo caption.
+        """
+        frames = _validate_frame_ids(frame_ids)
+        norm_ext = ext.lstrip(".").lower()
+        if not _EXT_RE.fullmatch(norm_ext):
+            raise ValueError(f"invalid media file extension: {ext!r}")
+        clean_etag = _normalize_etag(etag)
+        body = {
+            "file_upload": {"bucket": bucket, "etag": f'"{clean_etag}"', "key": key},
+            "frame_ids": frames,
+            "caption": caption,
+            "ext": norm_ext,
+        }
+        return await self.request("POST", f"{API_PREFIX}/messages/uploads", json=body)
+
+    async def upload_media(
+        self,
+        frame_ids: Sequence[str | int],
+        file_data: bytes,
+        ext: str,
+        content_type: str,
+        *,
+        caption: str = "",
+        upload_timeout: float = UPLOAD_TIMEOUT,
+    ) -> _JSON:
+        """Upload a photo or video end-to-end: fetch S3 creds, SigV4 PUT, notify Skylight.
+
+        Args:
+            frame_ids: One or more frame ids to receive the upload.
+            file_data: Raw file bytes.
+            ext: File extension, for example ``"jpg"``, ``"png"``, or ``"mp4"``.
+            content_type: MIME type, for example ``"image/jpeg"``.
+            caption: Optional photo caption.
+            upload_timeout: Time limit for the S3 PUT request, in seconds.
+        """
+        frames = _validate_frame_ids(frame_ids)
+        if not isinstance(file_data, bytes) or not file_data:
+            raise ValueError("file_data must be non-empty bytes")
+        norm_ext = ext.lstrip(".").lower()
+        if not _EXT_RE.fullmatch(norm_ext):
+            raise ValueError(f"invalid media file extension: {ext!r}")
+        if not isinstance(content_type, str) or not content_type.strip():
+            raise ValueError("content_type must not be blank")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in content_type):
+            raise ValueError("content_type must not contain control characters")
+        clean_content_type = re.sub(r" +", " ", content_type.strip())
+
+        creds_resp = await self.get_cloud_upload_credentials()
+        try:
+            data = creds_resp["data"]
+            creds = data["credentials"]
+            bucket = data["bucket"]
+            region = data["region"]
+            raw_prefix = data["key_prefix"]
+            if not isinstance(raw_prefix, str):
+                raise TypeError("key_prefix must be a string")
+            prefix = raw_prefix.rstrip("/")
+            access_key = creds["access_key_id"]
+            secret_key = creds["secret_access_key"]
+            session_token = creds["session_token"]
+            if not all(
+                isinstance(v, str)
+                and v.strip()
+                and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in v)
+                for v in (bucket, region, prefix, access_key, secret_key, session_token)
+            ):
+                raise TypeError("credential fields must be non-empty safe strings")
+            key = f"{prefix}/{uuid.uuid4()}.{norm_ext}"
+            s3_url = build_s3_put_url(bucket, region, key)
+        except (KeyError, TypeError, AttributeError, ValueError) as err:
+            raise ApiError(
+                200,
+                f"cloud_upload_credentials returned malformed data: {err}",
+                url=f"{self._base_url}{API_PREFIX}/messages/cloud_upload_credentials",
+            ) from err
+
+        put_headers = await asyncio.to_thread(
+            sigv4_sign,
+            "PUT",
+            s3_url,
+            {"Content-Type": clean_content_type},
+            file_data,
+            access_key,
+            secret_key,
+            session_token,
+            region=region,
+        )
+        put_headers["Content-Length"] = str(len(file_data))
+
+        async with self._get_session().put(
+            s3_url,
+            data=file_data,
+            headers=put_headers,
+            allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=upload_timeout),
+        ) as resp:
+            if resp.status not in (200, 204):
+                text = await resp.text(errors="replace")
+                raise ApiError(
+                    resp.status,
+                    f"S3 upload failed: {text[:200] or resp.reason or 'unknown error'}",
+                    url=s3_url,
+                )
+            raw_etag = resp.headers.get("ETag")
+            try:
+                etag = _normalize_etag(raw_etag)
+            except ValueError as err:
+                raise ApiError(resp.status, f"S3 upload response {err}", url=s3_url) from err
+
+        return await self.notify_media_upload(
+            frames,
+            bucket=bucket,
+            key=key,
+            etag=etag,
+            ext=norm_ext,
+            caption=caption,
+        )
 
     # ------------------------------------------------------------------ meals
 

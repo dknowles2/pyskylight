@@ -24,7 +24,7 @@ GENERIC_PAYLOAD: dict[str, Any] = {
 }
 
 # Methods that do not call a specific endpoint.
-SKIP = {"close", "request"}
+SKIP = {"close", "request", "upload_media"}
 
 # Arguments that the test cannot find from the method signature.
 OVERRIDES: dict[str, dict[str, Any]] = {
@@ -48,6 +48,7 @@ VERB_EXCEPTIONS = {
     "update_reward": "PATCH",  # PATCH /rewards/{id}
     "set_push_notifications": "PATCH",  # PATCH /user/push_toggler
     "set_marketing_emails": "PATCH",  # PATCH /user/klaviyo_toggler
+    "notify_media_upload": "POST",  # POST /messages/uploads
 }
 
 EXPECTED_METHOD = {
