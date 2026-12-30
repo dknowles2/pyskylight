@@ -4,7 +4,7 @@ name: Release
 # Trusted Publishing: PyPI checks the identity of this workflow (with OIDC), so
 # it is not necessary to store an API token. Set this up once at
 # https://pypi.org/manage/account/publishing/ with these values:
-#   owner: dknowles2   repository: pyskylight
+#   owner: skylight-community   repository: pyskylight
 #   workflow: release.yml   environment: pypi
 on:
   release:
