@@ -30,6 +30,7 @@ __all__ = [
     "MealCategory",
     "MealSitting",
     "Message",
+    "MessagePage",
     "NightlightColor",
     "Nudge",
     "NudgeDelivery",
@@ -316,6 +317,24 @@ class Message(ApiObject):
     sender_id: int | None = None
     from_email: str | None = None
     comments_count: int | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class MessagePage:
+    """One page from ``GET /api/frames/{id}/messages`` with pagination metadata.
+
+    Attributes:
+        messages: Photos and videos on this page, newest first.
+        next_page_token: Cursor for the next page, or ``None`` if this is the
+            last page.
+        current_page: Page number from ``meta.current_page``, if present.
+        num_pages: Total page count from ``meta.num_pages``, if present.
+    """
+
+    messages: list[Message] = field(default_factory=list)
+    next_page_token: str | None = None
+    current_page: int | None = None
+    num_pages: int | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
