@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import json as json_mod
 import logging
 import re
 import time
@@ -21,6 +22,7 @@ from .const import (
     API_VERSION,
     BASE_URL,
     DEFAULT_TIMEOUT,
+    ETAG_CACHE_MAX_ENTRIES,
     NUDGE_API_VERSION,
     UPLOAD_TIMEOUT,
     USER_AGENT,
@@ -70,6 +72,26 @@ _JSON = Any
 
 _INT_ID_RE = re.compile(r"[1-9][0-9]*")
 _EXT_RE = re.compile(r"^[a-z0-9]{1,10}$")
+_PATH_RE = re.compile(r"\A/api(?:/[A-Za-z0-9_-]+)+\Z")
+
+
+def _validate_path(path: str) -> str:
+    """Validate that ``path`` is a safe ``/api/...`` path with no traversal or query."""
+    if not isinstance(path, str) or not _PATH_RE.fullmatch(path):
+        raise ValueError(f"refusing to request unsafe API path: {path!r}")
+    return path
+
+
+def _body_hint(text: str) -> str:
+    """Describe a non-JSON body by byte size and class only, never by content."""
+    first = text.lstrip("\ufeff \t\r\n")[:1]
+    size = len(text.encode("utf-8", errors="replace"))
+    if first == "<":
+        return f"HTML ({size} bytes)"
+    if first in ("{", "["):
+        return f"malformed JSON ({size} bytes)"
+    return f"non-JSON text ({size} bytes)"
+
 
 #: Headers that gate delivery on Messages (nudges) routes.
 _NUDGE_HEADERS: Mapping[str, str] = {
@@ -264,6 +286,7 @@ class Skylight:
         self._owns_session = session is None
         self._base_url = base_url.rstrip("/")
         self._timeout = aiohttp.ClientTimeout(total=timeout)
+        self._etags: dict[tuple[str, tuple[tuple[str, str], ...]], tuple[str, str]] = {}
 
     # ---------------------------------------------------------------- requests
 
@@ -309,6 +332,7 @@ class Skylight:
         params: Mapping[str, str] | None = None,
         json: Any = None,
         headers: Mapping[str, str] | None = None,
+        cacheable: bool = False,
     ) -> Any:
         """Send an authenticated request to any API path.
 
@@ -318,26 +342,40 @@ class Skylight:
             params: Query parameters. The values must be strings.
             json: Request body, which is sent as JSON.
             headers: Optional extra headers merged over the default request headers.
+            cacheable: If ``True`` on a ``GET``, send ``If-None-Match`` and
+                replay the cached body on HTTP ``304``.
 
         Returns:
             The decoded JSON body, or ``None`` if the response is empty.
 
         Raises:
+            ValueError: If ``path`` is not a safe ``/api/...`` path.
             AuthenticationError: If the API rejected the token and the auth handler
                 could not get a new one.
             NotAuthorizedError: On 401/403, after one attempt to get a new token.
             NotFoundError: On 404.
             RateLimitError: On 429.
-            ApiError: On any other error status.
+            ApiError: On any other error status or non-JSON 2xx response.
+            SkylightError: On transport or timeout errors.
         """
+        _validate_path(path)
         token = await self._auth.access_token()
-        result = await self._send(method, path, token, params, json, headers=headers)
+        result = await self._send(
+            method, path, token, params, json, headers=headers, cacheable=cacheable
+        )
         if result is not _RETRY:
             return result
         # The API rejected the token. Get a new token and try one more time.
         token = await self._auth.refresh_if_stale(token)
         result = await self._send(
-            method, path, token, params, json, headers=headers, allow_retry=False
+            method,
+            path,
+            token,
+            params,
+            json,
+            headers=headers,
+            cacheable=cacheable,
+            allow_retry=False,
         )
         return None if result is _RETRY else result
 
@@ -350,8 +388,10 @@ class Skylight:
         json: Any,
         *,
         headers: Mapping[str, str] | None = None,
+        cacheable: bool = False,
         allow_retry: bool = True,
     ) -> Any:
+        _validate_path(path)
         url = f"{self._base_url}{path}"
         started = time.monotonic()
         req_headers = self._headers(token)
@@ -362,58 +402,108 @@ class Skylight:
                     del req_headers[existing]
                 req_headers[key] = value
                 lower_map[key.lower()] = key
-        async with self._get_session().request(
-            method,
-            url,
-            params=dict(params) if params else None,
-            json=json,
-            headers=req_headers,
-            timeout=self._timeout,
-        ) as resp:
-            # Do not log bodies or headers. Bodies contain private data, such as
-            # chores and calendar events. Headers contain the access token. Users
-            # paste this log into bug reports.
-            _LOGGER.debug(
-                "%s %s -> %s in %dms",
+
+        cache_key: tuple[str, tuple[tuple[str, str], ...]] | None = None
+        sent_cached: tuple[str, str] | None = None
+        if cacheable and method.upper() == "GET" and not headers:
+            cache_key = (path, tuple(sorted(params.items())) if params else ())
+            if (cached := self._etags.get(cache_key)) is not None:
+                sent_cached = cached
+                req_headers["If-None-Match"] = cached[0]
+
+        try:
+            async with self._get_session().request(
                 method,
-                path,
-                resp.status,
-                (time.monotonic() - started) * 1000,
-            )
-            if resp.status == 304 or resp.status == 204:
-                return None
-            body: Any = None
-            if resp.content_length != 0:
-                try:
-                    body = await resp.json(content_type=None)
-                except ValueError:
-                    body = None
-            if resp.status < 400:
-                return body
+                url,
+                params=dict(params) if params else None,
+                json=json,
+                headers=req_headers,
+                timeout=self._timeout,
+            ) as resp:
+                # Do not log bodies or headers. Bodies contain private data, such as
+                # chores and calendar events. Headers contain the access token. Users
+                # paste this log into bug reports.
+                _LOGGER.debug(
+                    "%s %s -> %s in %dms",
+                    method,
+                    path,
+                    resp.status,
+                    (time.monotonic() - started) * 1000,
+                )
+                if resp.status == 204:
+                    if cache_key is not None:
+                        self._etags.pop(cache_key, None)
+                    return None
+                if resp.status == 304:
+                    if sent_cached is not None:
+                        if cache_key is not None and cache_key in self._etags:
+                            entry = self._etags.pop(cache_key)
+                            self._etags[cache_key] = entry
+                        return json_mod.loads(sent_cached[1])
+                    return None
 
-            if resp.status in (401, 403) and allow_retry:
-                return _RETRY
+                text = await resp.text(errors="replace")
+                if resp.status < 400:
+                    if not text.strip():
+                        if cache_key is not None:
+                            self._etags.pop(cache_key, None)
+                        return None
+                    try:
+                        body = json_mod.loads(text)
+                    except ValueError as err:
+                        raise ApiError(
+                            resp.status,
+                            f"unexpected non-JSON response ({_body_hint(text)})",
+                            url=url,
+                        ) from err
+                    if cache_key is not None and 200 <= resp.status < 300:
+                        etag = (resp.headers.get("ETag") or "").strip()
+                        if etag:
+                            if cache_key in self._etags:
+                                del self._etags[cache_key]
+                            elif len(self._etags) >= ETAG_CACHE_MAX_ENTRIES:
+                                del self._etags[next(iter(self._etags))]
+                            self._etags[cache_key] = (etag, text)
+                        else:
+                            self._etags.pop(cache_key, None)
+                    return body
 
-            raw_errors = body.get("errors") if isinstance(body, dict) else None
-            errors = _flatten_errors(raw_errors) or None
-            message = _error_message(body) or resp.reason or "request failed"
-            error_type: type[ApiError] = ApiError
-            if resp.status in (401, 403):
-                error_type = NotAuthorizedError
-            elif resp.status == 404:
-                error_type = NotFoundError
-            elif resp.status == 429:
-                error_type = RateLimitError
-            raise error_type(resp.status, message, errors=errors, url=url)
+                if resp.status in (401, 403) and allow_retry:
+                    return _RETRY
+
+                error_body: Any = None
+                if text.strip():
+                    try:
+                        error_body = json_mod.loads(text)
+                    except ValueError:
+                        error_body = None
+
+                raw_errors = error_body.get("errors") if isinstance(error_body, dict) else None
+                errors = _flatten_errors(raw_errors) or None
+                message = _error_message(error_body) or resp.reason or "request failed"
+                error_type: type[ApiError] = ApiError
+                if resp.status in (401, 403):
+                    error_type = NotAuthorizedError
+                elif resp.status == 404:
+                    error_type = NotFoundError
+                elif resp.status == 429:
+                    error_type = RateLimitError
+                raise error_type(resp.status, message, errors=errors, url=url)
+        except (TimeoutError, aiohttp.ClientError) as err:
+            detail = str(err) or type(err).__name__
+            raise SkylightError(f"{method} {path} failed: {detail}") from err
 
     async def _get(
         self,
         path: str,
         *,
         headers: Mapping[str, str] | None = None,
+        cacheable: bool = False,
         **params: Any,
     ) -> Any:
-        return await self.request("GET", path, params=_params(**params), headers=headers)
+        return await self.request(
+            "GET", path, params=_params(**params), headers=headers, cacheable=cacheable
+        )
 
     # ------------------------------------------------------------------- user
 
@@ -457,11 +547,13 @@ class Skylight:
 
     async def get_frames(self) -> list[Frame]:
         """List all frames that the user can access."""
-        return Frame.from_document(await self._get(f"{API_PREFIX}/frames"))
+        return Frame.from_document(await self._get(f"{API_PREFIX}/frames", cacheable=True))
 
     async def get_frame(self, frame_id: str | int) -> Frame:
         """Get one frame."""
-        return Frame.one_from_document(await self._get(f"{API_PREFIX}/frames/{frame_id}"))
+        return Frame.one_from_document(
+            await self._get(f"{API_PREFIX}/frames/{frame_id}", cacheable=True)
+        )
 
     async def get_calendar_frames(self) -> list[Frame]:
         """List the frames whose calendar the user can see.
@@ -521,6 +613,7 @@ class Skylight:
         return Category.from_document(
             await self._get(
                 f"{API_PREFIX}/frames/{frame_id}/categories",
+                cacheable=True,
                 include_profiles=include_profiles,
             )
         )
@@ -1241,7 +1334,7 @@ class Skylight:
     async def get_source_calendars(self, frame_id: str | int) -> list[SourceCalendar]:
         """List the calendars that are synced to a frame."""
         return SourceCalendar.from_document(
-            await self._get(f"{API_PREFIX}/frames/{frame_id}/source_calendars")
+            await self._get(f"{API_PREFIX}/frames/{frame_id}/source_calendars", cacheable=True)
         )
 
     async def get_source_calendar(
@@ -1316,7 +1409,9 @@ class Skylight:
 
     async def get_devices(self, frame_id: str | int) -> list[Device]:
         """List the physical devices that belong to a frame."""
-        return Device.from_document(await self._get(f"{API_PREFIX}/frames/{frame_id}/devices"))
+        return Device.from_document(
+            await self._get(f"{API_PREFIX}/frames/{frame_id}/devices", cacheable=True)
+        )
 
     async def get_device(self, frame_id: str | int, device_id: str | int) -> Device:
         """Get one device."""
@@ -2078,25 +2173,29 @@ class Skylight:
         )
         put_headers["Content-Length"] = str(len(file_data))
 
-        async with self._get_session().put(
-            s3_url,
-            data=file_data,
-            headers=put_headers,
-            allow_redirects=False,
-            timeout=aiohttp.ClientTimeout(total=upload_timeout),
-        ) as resp:
-            if resp.status not in (200, 204):
-                text = await resp.text(errors="replace")
-                raise ApiError(
-                    resp.status,
-                    f"S3 upload failed: {text[:200] or resp.reason or 'unknown error'}",
-                    url=s3_url,
-                )
-            raw_etag = resp.headers.get("ETag")
-            try:
-                etag = _normalize_etag(raw_etag)
-            except ValueError as err:
-                raise ApiError(resp.status, f"S3 upload response {err}", url=s3_url) from err
+        try:
+            async with self._get_session().put(
+                s3_url,
+                data=file_data,
+                headers=put_headers,
+                allow_redirects=False,
+                timeout=aiohttp.ClientTimeout(total=upload_timeout),
+            ) as resp:
+                if resp.status not in (200, 204):
+                    text = await resp.text(errors="replace")
+                    raise ApiError(
+                        resp.status,
+                        f"S3 upload failed: {text[:200] or resp.reason or 'unknown error'}",
+                        url=s3_url,
+                    )
+                raw_etag = resp.headers.get("ETag")
+                try:
+                    etag = _normalize_etag(raw_etag)
+                except ValueError as err:
+                    raise ApiError(resp.status, f"S3 upload response {err}", url=s3_url) from err
+        except (TimeoutError, aiohttp.ClientError) as err:
+            detail = str(err) or type(err).__name__
+            raise SkylightError(f"S3 upload failed: {detail}") from err
 
         return await self.notify_media_upload(
             frames,
@@ -2306,11 +2405,11 @@ class Skylight:
 
     async def get_colors(self) -> _JSON:
         """Get the colors that you can use for profiles and lists."""
-        return await self._get(f"{API_PREFIX}/colors")
+        return await self._get(f"{API_PREFIX}/colors", cacheable=True)
 
     async def get_avatars(self) -> _JSON:
         """Get the available profile avatars."""
-        return await self._get(f"{API_PREFIX}/avatars")
+        return await self._get(f"{API_PREFIX}/avatars", cacheable=True)
 
 
 class _Retry:

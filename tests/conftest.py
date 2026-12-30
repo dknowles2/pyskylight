@@ -34,12 +34,21 @@ class FakeApi:
     requests: list[RecordedRequest] = field(default_factory=list)
     responses: deque = field(default_factory=deque)
 
-    def queue(self, payload: Any = None, status: int = 200) -> None:
-        self.responses.append((status, payload))
+    def queue(
+        self, payload: Any = None, status: int = 200, *, headers: dict[str, str] | None = None
+    ) -> None:
+        self.responses.append((status, payload, headers))
 
-    def queue_raw(self, text: str, status: int = 200, content_type: str = "text/plain") -> None:
+    def queue_raw(
+        self,
+        text: str,
+        status: int = 200,
+        content_type: str = "text/plain",
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> None:
         """Queue a response body that is not JSON."""
-        self.responses.append((status, _Raw(text, content_type)))
+        self.responses.append((status, _Raw(text, content_type), headers))
 
     @property
     def last(self) -> RecordedRequest:
@@ -61,12 +70,14 @@ class FakeApi:
                 body=body,
             )
         )
-        status, payload = self.responses.popleft() if self.responses else (200, {})
+        status, payload, headers = self.responses.popleft() if self.responses else (200, {}, None)
         if payload is None:
-            return web.Response(status=status)
+            return web.Response(status=status, headers=headers)
         if isinstance(payload, _Raw):
-            return web.Response(text=payload.text, status=status, content_type=payload.content_type)
-        return web.json_response(payload, status=status)
+            return web.Response(
+                text=payload.text, status=status, content_type=payload.content_type, headers=headers
+            )
+        return web.json_response(payload, status=status, headers=headers)
 
 
 @pytest.fixture

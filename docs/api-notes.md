@@ -97,9 +97,11 @@ Only the spec and its examples record these facts:
   `completed`. **`chore.status`** can be `pending`, and possibly other values.
 - **`GET .../lists/{listId}`** returns the list items in `included` and the sections in
   `meta.sections`. `get_list()` puts both of them in the `SkylightList` that it returns.
-- **304 Not Modified** is documented for almost every GET, so the API seems to support
-  requests such as "send this only if it changed". pyskylight does not treat a 304 as an
-  error. It returns `None` or an empty list. It does not send `If-None-Match` yet.
+- **304 Not Modified** is supported via opt-in `If-None-Match` ETag caching on
+  the getters that the web app revalidates (`get_frames`, `get_frame`,
+  `get_devices`, `get_categories`, `get_source_calendars`, `get_avatars`, and
+  `get_colors`). On `304`, pyskylight replays the cached body (or returns `None`
+  if no cached entry was sent).
 - **`calendar_events`** requires `date_min` and `date_max`. It also accepts `include`, a
   comma-separated list of `categories,calendar_account,event_notification_setting`.
 - **`chores`** accepts `after`, `before`, `include_late`, and `filter=linked_to_profile`.
