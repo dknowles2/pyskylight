@@ -238,8 +238,10 @@ same chore for more than one profile, not a set of different chores. If you send
 `{"chores": [...]}` array, the API returns a 500. Rewards, nudges, and reward points all take
 `category_ids`.
 
-**A category is required** for chores, rewards, nudges, and reward points
-(`422 Category is required` / `Category ids is required`).
+**A category is required** for chores, rewards, and reward points
+(`422 Category is required` / `Category ids is required`). For nudges, either
+pass `all_profiles: true` (omitting `category_ids`) or pass `all_profiles: false`
+with a non-empty integer `category_ids` list (see below).
 
 **Completions.** `PUT /chores/{id}/completions` accepts the `status` values `"complete"` and
 `"pending"`. It does **not** accept `"completed"` or `"skipped"`. Both fail with
@@ -329,45 +331,28 @@ Every message we saw had `asset_type: "photo"` and an empty caption. The caption
 but we have not seen it in use. Frames also support video, so there are probably other asset
 types. We have no information about them.
 
-## Nudges, tested on a test frame
+## Nudges (Messages)
 
-A nudge is a spoken reminder. The frame reads the `body` aloud at the time in `deliver_at`,
-for the profiles in `category_ids`.
+A nudge (called **Messages** in the Skylight app) is a full-screen popup on the
+frame, optionally read aloud.
 
-**A calendar display does not play nudges.** We sent two nudges for a family member to a real
-`15-CAL-2.0`. One had `deliver_at` set to the current time, and the other was two minutes
-later. We did not hear either of them, and neither appeared on the frame. However, the API
-showed no problem. It created the nudges, created the audio, and included them in the list.
+**`Skylight-Api-Version: 2026-12-14` gates delivery.** Earlier tests sent
+`2026-05-01` without `all_profiles`/`all_devices`; Skylight returned `200`,
+created the nudge, and never rendered it on a `15-CAL-2.0`. With
+`Skylight-Api-Version: 2026-12-14`, `User-Agent: SkylightMobile (web)`,
+`Origin: https://ourskylight.com`, and `Referer: https://ourskylight.com/`,
+calendar displays render nudges immediately at `deliver_at` and record each
+delivery in `GET /api/frames/{id}/nudge_deliveries`.
 
-The most likely reason is that only a Skylight Buddy can play nudges. The API says this
-clearly for alarms: `422 Device must be a buddy device`. An alarm belongs to a *device*, so
-the API can check the type of device. A nudge belongs to the *frame*, so the API does not know
-which device must play it, and it accepts the request. If `create_nudge` succeeds, this does
-not mean that anybody will hear the nudge.
+**Targeting rules fail silently if wrong:**
 
-**The Skylight server creates the audio.** `audio_url` is `null` when you create the nudge.
-Within about ten seconds, it contains a signed S3 URL for `nudge_<id>.mp3`. The API creates a
-new URL each time you read the nudge, and the URL expires soon. Download the audio when you
-need it, and do not store the URL.
-
-**`deliver_at` and `category_ids` are both required**, but the API checks them very little. An
-empty list returns `422 Category ids is required`. A `deliver_at` in the past is accepted. We
-do not know if the frame plays a nudge when its time has already passed. The API does not show
-this. To find out, you must listen to a real frame.
-
-**The default `voice_kind` is `kirk_voice`.** An unknown value returns a
-`500 Internal Server Error`, not a validation error. For this reason, you cannot find the valid
-values by trying different names. There is also no endpoint that lists the voices, as
-`GET /api/colors` does for colors.
-
-**The API does not delete nudges after it delivers them.** The list contains both past and
-future nudges.
-
-**`after` and `before` are both required** (`422 After/Before is required`). `before` means
-midnight UTC at the start of that date, so it does not include that day. For example, a query
-with `before=2026-08-09` does not return a nudge at `2026-08-09T03:01Z`, although that time is
-still the evening of the 8th in the time zone of the frame. To include a full day, pass the
-next day. We tested only this one case.
+- `all_profiles` and `all_devices` booleans must always be present.
+- `category_ids` must be integers (and omitted when `all_profiles=true`).
+- `device_ids` must be strings (numeric ids are silently dropped server-side).
+- `deliver_at` must include a timezone offset (naive timestamps are stored as UTC).
+- `voice_kind` accepts `kirk_voice`, `parent_voice`, or `silent` (`null` or any
+  other value returns HTTP 500).
+- `sender_category_id` is always included (`null` when unset).
 
 ## Device settings, tested on real hardware
 

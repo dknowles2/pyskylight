@@ -21,6 +21,14 @@ SCOPE = "everything"
 #: Value of the ``Skylight-Api-Version`` header.
 API_VERSION = "2026-05-01"
 
+#: Value of the ``Skylight-Api-Version`` header required for Messages (nudges)
+#: delivery. Requests without this version are accepted (200) but never render.
+NUDGE_API_VERSION = "2026-12-14"
+
+#: Origin and Referer headers sent by the Skylight web app on Messages routes.
+WEB_ORIGIN = "https://ourskylight.com"
+WEB_REFERER = "https://ourskylight.com/"
+
 #: Value of the ``User-Agent`` header.
 USER_AGENT = "SkylightMobile (web)"
 

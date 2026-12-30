@@ -40,6 +40,7 @@ VERB_EXCEPTIONS = {
     "update_task_box_item": "PATCH",
     "update_alarm": "PATCH",
     "update_nudge": "PATCH",
+    "update_nudge_notification_settings": "PATCH",
     "update_user_profile": "PATCH",
     "update_household_config": "PATCH",
     "update_task_notification_settings": "PATCH",
@@ -71,6 +72,8 @@ def _value_for(name: str, annotation: Any) -> Any:
     origin = get_origin(annotation)
     if origin in (list, Sequence) or annotation in (Sequence, list):
         return ["1"]
+    if name == "deliver_at":
+        return "2026-01-01T09:00:00Z"
     args = get_args(annotation)
     if args and any(a in (date, datetime) for a in args):
         return "2026-01-01"
@@ -78,7 +81,7 @@ def _value_for(name: str, annotation: Any) -> Any:
         return ["1"]
     if name.endswith("_id") or name == "id":
         return "1"
-    if name in ("date_min", "date_max", "after", "before", "start", "deliver_at"):
+    if name in ("date_min", "date_max", "after", "before", "start"):
         return "2026-01-01"
     if annotation is int or (args and int in args and str not in args):
         return 1
