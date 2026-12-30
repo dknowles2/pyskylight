@@ -44,3 +44,6 @@ TOKEN_EXPIRY_MARGIN = 60
 
 #: Default time limit for one request, in seconds.
 DEFAULT_TIMEOUT = 30
+
+#: Default time limit for S3 media uploads, in seconds.
+UPLOAD_TIMEOUT = 300
