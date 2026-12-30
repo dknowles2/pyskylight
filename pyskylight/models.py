@@ -28,6 +28,7 @@ __all__ = [
     "ListItemStatus",
     "ListKind",
     "MealCategory",
+    "MealSitting",
     "Message",
     "NightlightColor",
     "Nudge",
@@ -36,6 +37,7 @@ __all__ = [
     "Reward",
     "RewardPoint",
     "SkylightList",
+    "SleepMode",
     "SourceCalendar",
     "TaskBoxItem",
     "Token",
@@ -93,6 +95,15 @@ class ApplyTo:
     THIS = "this"
     THIS_AND_FUTURE = "this_and_future"
     ALL = "all"
+
+
+class SleepMode:
+    """Known values for ``sleep_mode`` on a device."""
+
+    SCREEN_OFF = "screen_off"
+    DIM_CLOCK = "dim_clock"
+
+    ALL = (SCREEN_OFF, DIM_CLOCK)
 
 
 class VoiceKind:
@@ -317,8 +328,38 @@ class MealCategory(ApiObject):
 
     label: str | None = None
     color: str | None = None
+    emoji_icon: str | None = None
     enabled: bool | None = None
     position: int | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class MealSitting(ApiObject):
+    """A planned meal placed in a meal category slot on a date."""
+
+    summary: str | None = None
+    description: str | None = None
+    note: str | None = None
+    rrule: str | None = None
+    draft: bool | None = None
+    recurring: bool | None = None
+    meal_category_id: str | None = field(default=None, metadata=relationship("meal_category"))
+    meal_recipe_id: str | None = field(default=None, metadata=relationship("meal_recipe"))
+
+    @classmethod
+    def from_resource(cls, resource: dict[str, Any]) -> MealSitting:
+        """Create a sitting from a JSON:API resource, falling back to attribute ids."""
+        sitting = super().from_resource(resource)
+        attrs = resource.get("attributes") or {}
+        updates: dict[str, Any] = {}
+        if sitting.meal_category_id is None and attrs.get("meal_category_id") is not None:
+            updates["meal_category_id"] = str(attrs["meal_category_id"])
+        if sitting.meal_recipe_id is None and attrs.get("meal_recipe_id") is not None:
+            updates["meal_recipe_id"] = str(attrs["meal_recipe_id"])
+        if updates:
+            for key, val in updates.items():
+                object.__setattr__(sitting, key, val)
+        return sitting
 
 
 @dataclass(frozen=True, kw_only=True)

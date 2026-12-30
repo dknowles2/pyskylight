@@ -46,6 +46,7 @@ from .models import (
     Frame,
     ListItem,
     MealCategory,
+    MealSitting,
     Message,
     Nudge,
     NudgeDelivery,
@@ -198,6 +199,15 @@ def _fmt(value: Any) -> str:
         return value.isoformat()
     if isinstance(value, (list, tuple, set)):
         return ",".join(_fmt(v) for v in value)
+    return str(value)
+
+
+def _fmt_date(value: date | str) -> str:
+    """Convert a date, datetime, or string to a ``YYYY-MM-DD`` date string."""
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
     return str(value)
 
 
@@ -1294,6 +1304,79 @@ class Skylight:
         """Remove a device from the frame."""
         await self.request("DELETE", f"{API_PREFIX}/frames/{frame_id}/devices/{device_id}")
 
+    async def start_device_sleep(self, frame_id: str | int, device_id: str | int) -> _JSON:
+        """Put a device to sleep now (Buddy control; Calendar frames ignore it)."""
+        return await self.request(
+            "POST", f"{API_PREFIX}/frames/{frame_id}/devices/{device_id}/start_sleep"
+        )
+
+    async def end_device_sleep(self, frame_id: str | int, device_id: str | int) -> _JSON:
+        """Wake a sleeping device now (Buddy control; Calendar frames ignore it)."""
+        return await self.request(
+            "POST", f"{API_PREFIX}/frames/{frame_id}/devices/{device_id}/end_sleep"
+        )
+
+    async def set_device_sleeping(
+        self, frame_id: str | int, device_id: str | int, sleeping: bool
+    ) -> _JSON:
+        """Put a device to sleep now or wake it now."""
+        if sleeping:
+            return await self.start_device_sleep(frame_id, device_id)
+        return await self.end_device_sleep(frame_id, device_id)
+
+    async def get_device_config(self, frame_id: str | int, device_id: str | int) -> _JSON:
+        """Get device configuration (observed in Skylight Android 2.37.0; unverified)."""
+        return await self._get(f"{API_PREFIX}/frames/{frame_id}/devices/{device_id}/device_config")
+
+    async def update_device_config(
+        self, frame_id: str | int, device_id: str | int, **fields: Any
+    ) -> _JSON:
+        """Update device configuration (observed in Skylight Android 2.37.0; unverified)."""
+        return await self.request(
+            "PATCH",
+            f"{API_PREFIX}/frames/{frame_id}/devices/{device_id}/device_config",
+            json=fields,
+        )
+
+    async def get_sleep_schedule_blocks(self, frame_id: str | int, device_id: str | int) -> _JSON:
+        """List Buddy Ok-to-Wake sleep schedule blocks on a device (unverified)."""
+        return await self._get(
+            f"{API_PREFIX}/frames/{frame_id}/devices/{device_id}/sleep_schedule_blocks"
+        )
+
+    async def create_sleep_schedule_block(
+        self, frame_id: str | int, device_id: str | int, **fields: Any
+    ) -> _JSON:
+        """Create a Buddy sleep schedule block on a device (unverified)."""
+        return await self.request(
+            "POST",
+            f"{API_PREFIX}/frames/{frame_id}/devices/{device_id}/sleep_schedule_blocks",
+            json=fields,
+        )
+
+    async def update_sleep_schedule_block(
+        self,
+        frame_id: str | int,
+        device_id: str | int,
+        block_id: str | int,
+        **fields: Any,
+    ) -> _JSON:
+        """Update a Buddy sleep schedule block on a device (unverified)."""
+        return await self.request(
+            "PATCH",
+            f"{API_PREFIX}/frames/{frame_id}/devices/{device_id}/sleep_schedule_blocks/{block_id}",
+            json=fields,
+        )
+
+    async def delete_sleep_schedule_block(
+        self, frame_id: str | int, device_id: str | int, block_id: str | int
+    ) -> None:
+        """Delete a Buddy sleep schedule block on a device (unverified)."""
+        await self.request(
+            "DELETE",
+            f"{API_PREFIX}/frames/{frame_id}/devices/{device_id}/sleep_schedule_blocks/{block_id}",
+        )
+
     async def get_alarms(self, frame_id: str | int, device_id: str | int) -> list[Alarm]:
         """List the alarms on a device."""
         return Alarm.from_document(
@@ -1867,12 +1950,30 @@ class Skylight:
             await self._get(f"{API_PREFIX}/frames/{frame_id}/meals/categories")
         )
 
+    async def update_meal_category(
+        self, frame_id: str | int, category_id: str | int, **fields: Any
+    ) -> MealCategory:
+        """Update a meal category (for example, ``enabled=False``)."""
+        return MealCategory.one_from_document(
+            await self.request(
+                "PATCH",
+                f"{API_PREFIX}/frames/{frame_id}/meals/categories/{category_id}",
+                json=fields,
+            )
+        )
+
     async def get_meal_recipes(self, frame_id: str | int) -> list[Recipe]:
         """List the recipes, including the meal category of each one."""
         return Recipe.from_document(
             await self._get(
                 f"{API_PREFIX}/frames/{frame_id}/meals/recipes", include="meal_category"
             )
+        )
+
+    async def get_meal_recipe(self, frame_id: str | int, recipe_id: str | int) -> Recipe:
+        """Get one recipe."""
+        return Recipe.one_from_document(
+            await self._get(f"{API_PREFIX}/frames/{frame_id}/meals/recipes/{recipe_id}")
         )
 
     async def create_meal_recipe(
@@ -1898,6 +1999,25 @@ class Skylight:
             )
         )
 
+    async def update_meal_recipe(
+        self, frame_id: str | int, recipe_id: str | int, **fields: Any
+    ) -> Recipe:
+        """Update a recipe (``summary``, ``description``, ``meal_category_id``)."""
+        payload = dict(fields)
+        if "meal_category_id" in payload and payload["meal_category_id"] is not None:
+            payload["meal_category_id"] = str(payload["meal_category_id"])
+        return Recipe.one_from_document(
+            await self.request(
+                "PATCH",
+                f"{API_PREFIX}/frames/{frame_id}/meals/recipes/{recipe_id}",
+                json=payload,
+            )
+        )
+
+    async def delete_meal_recipe(self, frame_id: str | int, recipe_id: str | int) -> None:
+        """Delete a recipe."""
+        await self.request("DELETE", f"{API_PREFIX}/frames/{frame_id}/meals/recipes/{recipe_id}")
+
     async def add_recipe_to_grocery_list(self, frame_id: str | int, recipe_id: str | int) -> _JSON:
         """Add the ingredients of a recipe to the default grocery list of the frame.
 
@@ -1920,10 +2040,16 @@ class Skylight:
         return await self.request(
             "POST",
             f"{API_PREFIX}/frames/{frame_id}/meals/recipes/{recipe_id}/add_to_grocery_list",
+            json={},
         )
 
     async def get_meal_sittings(
-        self, frame_id: str | int, date_min: date | str, date_max: date | str
+        self,
+        frame_id: str | int,
+        date_min: date | str,
+        date_max: date | str,
+        *,
+        include: Sequence[str] | str | None = "meal_category,meal_recipe",
     ) -> _JSON:
         """Get the planned meals in a date range.
 
@@ -1932,12 +2058,80 @@ class Skylight:
             date_min: Start of the range. If it is missing, the API returns
                 ``422 Date min is required``.
             date_max: End of the range.
+            include: Related resources to include, defaulting to
+                ``"meal_category,meal_recipe"``.
         """
         return await self._get(
             f"{API_PREFIX}/frames/{frame_id}/meals/sittings",
             date_min=date_min,
             date_max=date_max,
+            include=include,
         )
+
+    async def create_meal_sitting(
+        self,
+        frame_id: str | int,
+        sitting_date: date | str,
+        meal_category_id: str | int,
+        meal_recipe_id: str | int,
+        **fields: Any,
+    ) -> list[MealSitting]:
+        """Schedule a recipe into a meal slot on a date.
+
+        The API returns a JSON:API document whose ``data`` is a one-element
+        array, so this method returns ``list[MealSitting]``.
+        """
+        if "date" in fields:
+            raise ValueError("pass sitting_date instead of date")
+        payload = _body(
+            date=_fmt_date(sitting_date),
+            meal_category_id=str(meal_category_id),
+            meal_recipe_id=str(meal_recipe_id),
+            **fields,
+        )
+        return MealSitting.from_document(
+            await self.request(
+                "POST",
+                f"{API_PREFIX}/frames/{frame_id}/meals/sittings",
+                json=payload,
+            )
+        )
+
+    async def update_meal_sitting(
+        self,
+        frame_id: str | int,
+        sitting_id: str | int,
+        instance_date: date | str,
+        **fields: Any,
+    ) -> _JSON:
+        """Update a planned meal sitting instance on a specific date.
+
+        Defaults ``date`` in the PUT body to ``instance_date`` unless another
+        ``date`` is passed in ``**fields``.
+        """
+        date_str = _fmt_date(instance_date)
+        payload = dict(fields)
+        if "date" in payload and payload["date"] is not None:
+            payload["date"] = _fmt_date(payload["date"])
+        else:
+            payload.setdefault("date", date_str)
+        if "meal_category_id" in payload and payload["meal_category_id"] is not None:
+            payload["meal_category_id"] = str(payload["meal_category_id"])
+        if "meal_recipe_id" in payload and payload["meal_recipe_id"] is not None:
+            payload["meal_recipe_id"] = str(payload["meal_recipe_id"])
+        base = f"{API_PREFIX}/frames/{frame_id}/meals/sittings/{sitting_id}"
+        return await self.request("PUT", f"{base}/instances/{date_str}", json=payload)
+
+    async def delete_meal_sitting(
+        self,
+        frame_id: str | int,
+        sitting_id: str | int,
+        instance_date: date | str,
+    ) -> None:
+        """Delete a planned meal sitting instance on a specific date."""
+        date_str = _fmt_date(instance_date)
+        base = f"{API_PREFIX}/frames/{frame_id}/meals/sittings/{sitting_id}"
+        await self.request("DELETE", f"{base}/instances/{date_str}")
 
     # -------------------------------------------------------------- utilities
 
