@@ -3,6 +3,11 @@
 An async Python client for the [Skylight](https://www.skylight.com/) API. It
 supports calendars, chores, lists, meals, nudges, photos, rewards, and frames.
 
+> [!NOTE]
+> **Upcoming merge.** We moved this repository to `skylight-community/pyskylight` and plan to
+> merge it with [skylight-community/skylight-api](https://github.com/skylight-community/skylight-api)
+> into a single community-maintained client.
+
 > **Unofficial.** Skylight does not endorse this project and has no connection to it.
 > We learned how the API works by watching the traffic of the Skylight app. The API can
 > change without notice. Use this library only with accounts you own.
@@ -21,7 +26,7 @@ pip install pyskylight
 
 Versions show the release date (`YYYY.M.N`), not compatibility. Any release can contain a
 breaking change, so pin an exact version and read the
-[release notes](https://github.com/dknowles2/pyskylight/releases) before you upgrade.
+[release notes](https://github.com/skylight-community/pyskylight/releases) before you upgrade.
 
 ## Quick start
 
@@ -354,7 +359,7 @@ CI does these checks:
 
 CI publishes the package with
 [PyPI Trusted Publishing](https://docs.pypi.org/trusted-publishers/), so the repository does
-not store an API token. Set this up once on PyPI (Account → Publishing): owner `dknowles2`,
+not store an API token. Set this up once on PyPI (Account → Publishing): owner `skylight-community`,
 repository `pyskylight`, workflow `release.yml`, environment `pypi`.
 
 To make a release, open the draft on the GitHub releases page, check the notes and the tag

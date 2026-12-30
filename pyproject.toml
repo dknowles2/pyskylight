@@ -27,8 +27,8 @@ classifiers = [
 dependencies = ["aiohttp>=3.9"]
 
 [project.urls]
-Homepage = "https://github.com/dknowles2/pyskylight"
-Issues = "https://github.com/dknowles2/pyskylight/issues"
+Homepage = "https://github.com/skylight-community/pyskylight"
+Issues = "https://github.com/skylight-community/pyskylight/issues"
 
 [dependency-groups]
 dev = [
